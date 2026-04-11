@@ -1,0 +1,34 @@
+{
+  "name": "barz-cli",
+  "version": "0.1.0",
+  "description": "Barz CLI - Groq-powered rap writing",
+  "license": "LicenseRef-ILLCOAPPIVERSE",
+  "private": true,
+  "bin": {
+    "barz": "dist/index.js"
+  },
+  "type": "commonjs",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "dev": "ts-node src/index.ts"
+  },
+  "dependencies": {
+    "boxen": "^5.1.2",
+    "chalk": "^4.1.2",
+    "cli-cursor": "^4.0.0",
+    "cli-spinners": "^2.9.2",
+    "commander": "^12.1.0",
+    "dotenv": "^16.4.5",
+    "figlet": "^1.7.0",
+    "gradient-string": "^2.0.2",
+    "jimp": "^1.6.1",
+    "log-update": "^5.0.0",
+    "ora": "^6.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.10",
+    "ts-node": "^10.9.2",
+    "typescript": "^5.6.3"
+  }
+}

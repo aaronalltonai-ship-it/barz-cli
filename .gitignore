@@ -1,0 +1,9 @@
+node_modules/
+dist/
+exports/
+.env
+.env.*
+barz.env
+*.log
+_tmp_*
+_tmp*

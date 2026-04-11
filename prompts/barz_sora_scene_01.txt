@@ -1,0 +1,12 @@
+Use case: product commercial (Scene 1/4)
+Primary request: "BARZ CLI" splash screen with animated EQ bars
+Scene/background: warm studio desk, dark terminal UI on monitor, subtle lamp glow
+Subject: terminal UI splash with BARZ CLI logo and multicolor EQ bars
+Action: EQ bars pulse gently under the logo
+Camera: slow micro push-in, locked center framing
+Lighting/mood: warm key light, premium studio vibe
+Color palette: charcoal, warm amber, teal, electric cyan, soft magenta
+Style/format: cinematic product demo, crisp UI overlays, minimal motion blur
+Text (verbatim): "BARZ CLI"
+Constraints: no people, no faces, no logos besides BARZ CLI
+Avoid: neon cityscapes, glitch artifacts, flicker, jitter

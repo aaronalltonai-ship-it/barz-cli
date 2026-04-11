@@ -1,0 +1,18 @@
+Use case: product commercial
+Primary request: a cinematic 12-second spot for “Barz CLI,” a terminal-based rap writing assistant. Show the command palette, rhyme-colored lyrics, token/cost meter, and a Suno-ready export.
+Scene/background: warm studio desk, minimal setup, monitor showing a terminal UI, desk lamp glow, notebook and mic stand in soft focus. No people.
+Subject: terminal UI with Barz CLI visuals and animated lyric output.
+Action: UI animates from splash to command palette, generates lines with colored rhymes, cost meter ticks briefly, then an export “Suno-ready” file appears.
+Camera: slow push-in, subtle parallax, gentle 35mm look.
+Lighting/mood: warm key light, soft practical lamp, clean modern studio mood.
+Color palette: charcoal, warm amber, teal, electric cyan, soft magenta.
+Style/format: cinematic product demo, crisp UI overlays, minimal motion blur.
+Timing/beats:
+0–2s: BARZ CLI splash + EQ bars
+2–6s: command palette + prompt entry
+6–9s: lyric lines appear, rhymes highlighted
+9–12s: “Suno-ready export” with file path
+Audio: soft synth pad, subtle key clicks, gentle tape hiss (no music)
+Text (verbatim): "BARZ CLI" / "Write. Refine. Export." / "Suno-ready"
+Constraints: no people, no faces, no copyrighted music, no other brand logos.
+Avoid: neon cityscapes, cyberpunk haze, glitch artifacts, flicker, jitter.

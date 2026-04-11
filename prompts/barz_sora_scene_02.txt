@@ -1,0 +1,12 @@
+Use case: product commercial (Scene 2/4)
+Primary request: command palette opens in terminal, prompt typed
+Scene/background: same studio desk + terminal UI continuity
+Subject: command selector overlay with emoji icons, cursor active
+Action: palette opens, user types "write a hook about late nights"
+Camera: slow push-in, slight parallax on UI
+Lighting/mood: clean, focused, premium
+Color palette: charcoal, amber, teal
+Style/format: cinematic UI demo, crisp text
+Text (verbatim): "Command Selector" / "write a hook about late nights"
+Constraints: no people, no faces, no other brand logos
+Avoid: flicker, jitter, heavy glitch

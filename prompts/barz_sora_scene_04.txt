@@ -1,0 +1,12 @@
+Use case: product commercial (Scene 4/4)
+Primary request: export action shows Suno-ready file path
+Scene/background: same terminal UI continuity
+Subject: export confirmation + file path
+Action: "Export complete" then file path appears
+Camera: slow push-in, slight parallax
+Lighting/mood: clean, confident, finished
+Color palette: charcoal, amber, teal
+Style/format: cinematic product demo
+Text (verbatim): "Suno-ready" / "Export complete"
+Constraints: no people, no faces, no other brand logos
+Avoid: flicker, jitter, glitch artifacts
