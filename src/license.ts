@@ -11,6 +11,9 @@ type LicenseState = {
   lastChecked?: string;
   plan?: string;
   deviceId?: string;
+  ownerLifetime?: boolean;
+  ownerUser?: string;
+  ownerDeviceId?: string;
 };
 
 type LicenseResult = {
@@ -24,8 +27,19 @@ const TRIAL_DAYS = Number(process.env.BARZ_TRIAL_DAYS || 3);
 const CACHE_DAYS = Number(process.env.BARZ_LICENSE_CACHE_DAYS || 7);
 const LICENSE_URL = process.env.BARZ_LICENSE_URL || "";
 const LICENSE_KEY_ENV = process.env.BARZ_LICENSE_KEY || "";
+const DEV_BYPASS_LICENSE = /^(1|true|yes|on)$/i.test(
+  process.env.BARZ_DEV_BYPASS_LICENSE || process.env.ACLI_DEV_BYPASS_LICENSE || ""
+);
 
 let trialNoticeShown = false;
+
+function currentUser(): string {
+  try {
+    return os.userInfo().username || "";
+  } catch {
+    return "";
+  }
+}
 
 function licenseDir(): string {
   const custom = process.env.BARZ_LICENSE_DIR;
@@ -82,6 +96,15 @@ function computeDeviceId(state: LicenseState): string {
   state.deviceId = hash;
   saveState(state);
   return hash;
+}
+
+function isLifetimeOwner(state: LicenseState): boolean {
+  if (!state.ownerLifetime) return false;
+  const user = currentUser().toLowerCase();
+  if (state.ownerUser && state.ownerUser.toLowerCase() !== user) return false;
+  const deviceId = computeDeviceId(state);
+  if (state.ownerDeviceId && state.ownerDeviceId !== deviceId) return false;
+  return true;
 }
 
 function daysLeft(iso?: string): number {
@@ -165,6 +188,20 @@ async function validateLicenseRemote(key: string, state: LicenseState, feature?:
 
 export async function ensureEntitled(feature?: string): Promise<LicenseResult> {
   const state = loadState();
+  if (DEV_BYPASS_LICENSE) {
+    return {
+      allowed: true,
+      source: "license",
+      message: "Development license bypass enabled."
+    };
+  }
+  if (isLifetimeOwner(state)) {
+    return {
+      allowed: true,
+      source: "license",
+      message: "Owner lifetime entitlement active."
+    };
+  }
   const key = LICENSE_KEY_ENV || state.licenseKey || "";
   if (key) {
     if (state.validUntil && new Date(state.validUntil).getTime() > Date.now()) {
@@ -197,6 +234,24 @@ export function clearLicense() {
   saveState(state);
 }
 
+export function setLifetimeOwner(user?: string) {
+  const state = loadState();
+  state.ownerLifetime = true;
+  state.ownerUser = String(user || currentUser() || "").trim() || currentUser();
+  state.ownerDeviceId = computeDeviceId(state);
+  state.plan = "admin-lifetime";
+  saveState(state);
+}
+
+export function clearLifetimeOwner() {
+  const state = loadState();
+  state.ownerLifetime = undefined;
+  state.ownerUser = undefined;
+  state.ownerDeviceId = undefined;
+  if (state.plan === "admin-lifetime") state.plan = undefined;
+  saveState(state);
+}
+
 export function getLicenseStatus() {
   const state = loadState();
   const key = LICENSE_KEY_ENV || state.licenseKey || "";
@@ -206,7 +261,9 @@ export function getLicenseStatus() {
     validUntil: state.validUntil || "",
     trialExpires: state.trialExpires || "",
     trialDaysLeft: trialLeft,
-    plan: state.plan || ""
+    plan: state.plan || (isLifetimeOwner(state) ? "admin-lifetime" : (DEV_BYPASS_LICENSE ? "dev-bypass" : "")),
+    ownerLifetime: Boolean(state.ownerLifetime),
+    ownerUser: state.ownerUser || ""
   };
 }
 

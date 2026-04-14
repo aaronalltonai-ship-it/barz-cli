@@ -23,7 +23,10 @@ import { elevenSpeak } from "./elevenlabs";
 import { ProjectState, createProject, loadProject, saveProject, listProjects, resolveProjectPath, makeCacheKey } from "./project-store";
 import { TokenUsage, createTokenStats, addUsage, mergeUsage, getTokenBudget, inferContextLimit, checkBudget, checkContext, formatUsage, estimateCost, formatCost } from "./token-meter";
 import { groqListModels } from "./groq-models";
-import { getLicenseStatus, setLicenseKey, clearLicense } from "./license";
+import { getLicenseStatus, setLicenseKey, clearLicense, setLifetimeOwner, clearLifetimeOwner } from "./license";
+import { applyLanePreset, buildSongBlueprint, normalizeLane } from "./lanes";
+import { startBarzUi } from "./barz-ui";
+import { startHorrorcoreUi } from "./horrorcore-ui";
 
 dotenv.config();
 
@@ -44,6 +47,10 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
+function cloneJson<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value));
+}
+
 function parseBool(value: string): boolean | null {
   const normalized = value.toLowerCase();
   if (["true", "on", "yes", "1"].includes(normalized)) return true;
@@ -52,14 +59,20 @@ function parseBool(value: string): boolean | null {
 }
 
 function buildConfigFromOptions(options: Record<string, any>, base?: Config): Config {
-  const cfg: Config = JSON.parse(JSON.stringify(base || DEFAULT_CONFIG));
+  const cfg: Config = cloneJson(base || DEFAULT_CONFIG);
   if (!cfg.reasoning) cfg.reasoning = {};
+  const lane = normalizeLane(options.lane || cfg.lane || DEFAULT_CONFIG.lane, DEFAULT_CONFIG.lane);
+  if (!base || options.lane) {
+    applyLanePreset(cfg, null, null, lane);
+  }
+  cfg.lane = lane;
   if (options.prompt) cfg.prompt = String(options.prompt);
   if (options.energy) cfg.energy = options.energy;
   if (options.perspective) cfg.perspective = options.perspective;
   if (options.genre) cfg.genre = options.genre;
   if (options.structure) cfg.structure = options.structure;
   if (options.engine) cfg.engine = options.engine;
+  if (options.rapmap) cfg.rapMap = String(options.rapmap);
   if (typeof options.explicit === "boolean") cfg.explicit = options.explicit;
   if (typeof options.corny === "boolean") cfg.cornyFilter = options.corny;
   if (typeof options.originality === "boolean") cfg.originalityGuard = options.originality;
@@ -238,12 +251,14 @@ program.option("--env-file <path>", "Load env vars from file (optional)");
 
 function addConfigOptions(cmd: Command) {
   return cmd
+    .option("--lane <lane>", "Lane: hit|underground|battle")
     .option("--prompt <text>", "Song prompt")
-    .option("--energy <energy>", "Energy: focused|intense|smooth|uplift", DEFAULT_CONFIG.energy)
-    .option("--perspective <perspective>", "Perspective", DEFAULT_CONFIG.perspective)
-    .option("--genre <genre>", "Genre", DEFAULT_CONFIG.genre)
-    .option("--structure <structure>", "Structure", DEFAULT_CONFIG.structure)
-    .option("--engine <engine>", "Engine: barz|rapbots", DEFAULT_CONFIG.engine)
+    .option("--energy <energy>", "Energy: focused|intense|smooth|uplift")
+    .option("--perspective <perspective>", "Perspective")
+    .option("--genre <genre>", "Genre")
+    .option("--structure <structure>", "Structure")
+    .option("--engine <engine>", "Engine: barz|rapbots")
+    .option("--rapmap <pattern>", "Rapmap (e.g., 5a 5a 6b 6b)")
     .option("--explicit", "Allow explicit language")
     .option("--clean", "Force clean language")
     .option("--corny", "Enable corny filter")
@@ -251,7 +266,7 @@ function addConfigOptions(cmd: Command) {
     .option("--originality", "Enable originality guard")
     .option("--no-originality", "Disable originality guard")
     .option("--originality-threshold <value>", "Originality similarity threshold (0.3-1.0)")
-    .option("--syllables <count>", "Target syllables per line", String(DEFAULT_CONFIG.syllableTarget.count))
+    .option("--syllables <count>", "Target syllables per line")
     .option("--rhyme <value>", "Rhyme density (0-100)")
     .option("--internal <value>", "Internal rhyme density (0-100)")
     .option("--wordplay <value>", "Wordplay density (0-100)")
@@ -268,7 +283,7 @@ function addConfigOptions(cmd: Command) {
     .option("--reasoning-effort <effort>", "Reasoning effort: none|default|low|medium|high")
     .option("--project <name>", "Project name or path")
     .option("--voice <path>", "Voice input audio file (Groq Whisper)")
-    .option("--voice-model <model>", "Whisper model", DEFAULT_VOICE_MODEL)
+    .option("--voice-model <model>", "Whisper model")
     .option("--voice-lang <lang>", "Whisper language hint (optional)")
     .option("--voice-prompt <text>", "Whisper prompt hint (optional)");
 }
@@ -343,10 +358,10 @@ addConfigOptions(generate.command("song")
 
 addConfigOptions(generate.command("hook")
   .description("Generate a hook")
-  .option("--theme <text>", "Hook theme", DEFAULT_HOOK.theme)
-  .option("--keywords <list>", "Comma-separated keywords", DEFAULT_HOOK.keywords)
-  .option("--mood <mood>", "Hook mood", DEFAULT_HOOK.mood)
-  .option("--bars <count>", "Bars", String(DEFAULT_HOOK.bars))
+  .option("--theme <text>", "Hook theme")
+  .option("--keywords <list>", "Comma-separated keywords")
+  .option("--mood <mood>", "Hook mood")
+  .option("--bars <count>", "Bars")
   .option("--call-response", "Call and response")
   .option("--json", "Output JSON")
   .option("--out <file>", "Write output to file"))
@@ -371,7 +386,10 @@ addConfigOptions(generate.command("hook")
         uiError("Voice transcription failed: " + (err as Error).message);
       }
     }
-    const hookBase = project ? project.hook : DEFAULT_HOOK;
+    const hookBase = cloneJson(project ? project.hook : DEFAULT_HOOK);
+    if (!project || options.lane) {
+      applyLanePreset(cfg, hookBase, null, cfg.lane);
+    }
     const hookCtx: HookContext = {
       theme: voiceTheme || options.theme || hookBase.theme,
       keywords: options.keywords || hookBase.keywords || "",
@@ -401,7 +419,10 @@ addConfigOptions(generate.command("hook")
       stopSpinner(spinner, "Hook generation failed", false);
       uiError("Hook generation failed: " + (err as Error).message);
     }
-    if (!text) text = localGenerateHook(hookCtx, cfg);
+    if (!text) {
+      const blueprint = buildSongBlueprint({ ...cfg, prompt: hookCtx.theme || cfg.prompt }, [{ name: "Hook", lines: hookCtx.bars }]);
+      text = localGenerateHook(hookCtx, cfg, blueprint);
+    }
     if (decorate) await transition("Rendering output");
     const outputText = decorate ? colorizeRhymes(text) : text;
     if (usageBatch.totalTokens > 0) {
@@ -423,12 +444,12 @@ addConfigOptions(generate.command("hook")
 
 addConfigOptions(generate.command("punch")
   .description("Generate punchline setups")
-  .option("--topic <text>", "Punch topic", DEFAULT_PUNCH.topic)
-  .option("--keywords <list>", "Comma-separated keywords", DEFAULT_PUNCH.keywords)
-  .option("--setup <length>", "short|medium|long", DEFAULT_PUNCH.setup)
-  .option("--count <count>", "Number of punchlines", String(DEFAULT_PUNCH.count))
-  .option("--angle <angle>", "Angle", DEFAULT_PUNCH.angle)
-  .option("--tone <tone>", "Tone", DEFAULT_PUNCH.tone)
+  .option("--topic <text>", "Punch topic")
+  .option("--keywords <list>", "Comma-separated keywords")
+  .option("--setup <length>", "short|medium|long")
+  .option("--count <count>", "Number of punchlines")
+  .option("--angle <angle>", "Angle")
+  .option("--tone <tone>", "Tone")
   .option("--json", "Output JSON")
   .option("--out <file>", "Write output to file"))
   .action(async (options) => {
@@ -452,7 +473,10 @@ addConfigOptions(generate.command("punch")
         uiError("Voice transcription failed: " + (err as Error).message);
       }
     }
-    const punchBase = project ? project.punch : DEFAULT_PUNCH;
+    const punchBase = cloneJson(project ? project.punch : DEFAULT_PUNCH);
+    if (!project || options.lane) {
+      applyLanePreset(cfg, null, punchBase, cfg.lane);
+    }
     const punchCtx: PunchContext = {
       topic: voiceTopic || options.topic || punchBase.topic,
       keywords: options.keywords || punchBase.keywords || "",
@@ -483,7 +507,10 @@ addConfigOptions(generate.command("punch")
       stopSpinner(spinner, "Punchline generation failed", false);
       uiError("Punchline generation failed: " + (err as Error).message);
     }
-    if (!text) text = localGeneratePunchlines(punchCtx, cfg);
+    if (!text) {
+      const blueprint = buildSongBlueprint({ ...cfg, prompt: punchCtx.topic || cfg.prompt }, [{ name: "Verse 1", lines: punchCtx.count + 1 }]);
+      text = localGeneratePunchlines(punchCtx, cfg, blueprint);
+    }
     if (decorate) await transition("Rendering output");
     const outputText = decorate ? colorizeRhymes(text) : text;
     if (usageBatch.totalTokens > 0) {
@@ -670,13 +697,23 @@ licenseCmd.command("status").action(() => {
     validUntil: status.validUntil || "",
     trialExpires: status.trialExpires || "",
     trialDaysLeft: status.trialDaysLeft || 0,
-    plan: status.plan || ""
+    plan: status.plan || "",
+    ownerLifetime: Boolean((status as any).ownerLifetime),
+    ownerUser: (status as any).ownerUser || ""
   };
   writeOutput(JSON.stringify(view, null, 2));
 });
 licenseCmd.command("set <key>").action((key) => {
   setLicenseKey(String(key));
   writeOutput("License key saved.");
+});
+licenseCmd.command("owner-lifetime [user]").action((user) => {
+  setLifetimeOwner(user ? String(user) : undefined);
+  writeOutput("Owner lifetime enabled" + (user ? " for " + String(user) : "") + ".");
+});
+licenseCmd.command("clear-owner").action(() => {
+  clearLifetimeOwner();
+  writeOutput("Owner lifetime cleared.");
 });
 licenseCmd.command("clear").action(() => {
   clearLicense();
@@ -772,10 +809,47 @@ program
     await runStudio({ model: options.model || DEFAULT_MODEL, project: options.project });
   });
 
+program
+  .command("ui")
+  .description("Open the full local Barz web UI")
+  .option("--model <model>", "Groq model", DEFAULT_MODEL)
+  .option("--host <host>", "Host interface", "127.0.0.1")
+  .option("--port <port>", "Port", "3218")
+  .option("--no-open", "Do not auto-open the browser")
+  .action(async (options) => {
+    await startBarzUi({
+      model: options.model || DEFAULT_MODEL,
+      host: options.host || "127.0.0.1",
+      port: typeof options.port !== "undefined" ? Number(options.port) : 3218,
+      open: options.open
+    });
+  });
+
+program
+  .command("horror-ui")
+  .description("Open the local horrorcore song web UI")
+  .option("--model <model>", "Groq model", DEFAULT_MODEL)
+  .option("--host <host>", "Host interface", "127.0.0.1")
+  .option("--port <port>", "Port", "3217")
+  .option("--no-open", "Do not auto-open the browser")
+  .action(async (options) => {
+    await startHorrorcoreUi({
+      model: options.model || DEFAULT_MODEL,
+      host: options.host || "127.0.0.1",
+      port: options.port ? Number(options.port) : 3217,
+      open: options.open
+    });
+  });
+
 async function main() {
   const args = process.argv.slice(2);
   loadEnvFileFromArgs(args);
   applyCliKeys(args);
+  if (args.length === 0) {
+    await showSplash("BARZ CLI", "Studio mode");
+    await runStudio({ model: DEFAULT_MODEL });
+    return;
+  }
   const isStudio = args.includes("studio");
   const skipSplash = args.includes("--json") || args.includes("--out") || args.includes("--help") || args.includes("-h");
   if (!skipSplash) {

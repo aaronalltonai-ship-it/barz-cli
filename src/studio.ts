@@ -1,4 +1,5 @@
 import readline from "readline";
+import type { Server as HttpServer } from "http";
 import fs from "fs";
 import path from "path";
 import chalk from "chalk";
@@ -36,14 +37,19 @@ import { TokenUsage, createTokenStats, mergeUsage, addUsage, getTokenBudget, inf
 import { groqListModels } from "./groq-models";
 import { addReferenceLines, clearReferenceGuard, referenceStats } from "./reference-guard";
 import { copyTextToClipboard } from "./clipboard";
-import { computeRapbotsScore } from "./score";
+import { computeLaneScore } from "./score";
+import { applyLanePreset, buildSongBlueprint, detectLaneCue, LANE_DEFAULT_MULTI_PASS, normalizeLane } from "./lanes";
+import { startBarzUi } from "./barz-ui";
+import { startHorrorcoreUi } from "./horrorcore-ui";
 
 type PaletteItem = { cmd: string; desc: string; icon: string };
 const COMMAND_PALETTE: PaletteItem[] = [
   { cmd: "help", desc: "Show help", icon: "🧭" },
   { cmd: "config", desc: "Show current config", icon: "⚙️" },
+  { cmd: "lane set underground", desc: "Set lane", icon: "🛣️" },
   { cmd: "set prompt ", desc: "Set prompt text", icon: "📝" },
   { cmd: "set style ", desc: "Set style anchor text", icon: "🎭" },
+  { cmd: "set rapmap ", desc: "Set rapmap (syllables + rhyme)", icon: "🧩" },
   { cmd: "models", desc: "List Groq models", icon: "??" },
   { cmd: "gen song ai", desc: "Generate full song (AI)", icon: "🎼" },
   { cmd: "gen song local", desc: "Generate full song (local)", icon: "🧪" },
@@ -59,6 +65,9 @@ const COMMAND_PALETTE: PaletteItem[] = [
   { cmd: "fix nonhuman", desc: "Humanize templated lines", icon: "🧠" },
   { cmd: "reference status", desc: "Show reference hashes", icon: "🔗" },
   { cmd: "copy last", desc: "Copy last output", icon: "📋" },
+  { cmd: "preset hit", desc: "Hit preset", icon: "📻" },
+  { cmd: "preset underground", desc: "Underground preset", icon: "🧱" },
+  { cmd: "preset battle", desc: "Battle preset", icon: "🥊" },
   { cmd: "preset battle-hard", desc: "Battle-hard preset", icon: "🥊" },
   { cmd: "score song", desc: "Score current song", icon: "📊" },
   { cmd: "keep list", desc: "Show kept lines", icon: "📌" },
@@ -68,6 +77,7 @@ const COMMAND_PALETTE: PaletteItem[] = [
   { cmd: "project new ", desc: "Create and load project", icon: "🆕" },
   { cmd: "project load ", desc: "Load project", icon: "📂" },
   { cmd: "project save", desc: "Save current project", icon: "💾" },
+  { cmd: "ui", desc: "Open horrorcore web UI", icon: "🕸️" },
   { cmd: "voice <file> prompt", desc: "Transcribe voice to prompt", icon: "🎙️" },
   { cmd: "speak speech.mp3 last", desc: "Speak last output", icon: "🔊" },
   { cmd: "random start random", desc: "Start random word generator", icon: "🎲" },
@@ -112,8 +122,11 @@ const ROUTER_SYSTEM = [
   "score [song|last|verse]",
   "show|print song|hook|punch|last",
   "save|load hook|punch|song",
+  "lane set <hit|underground|battle>",
+  "preset hit|underground|battle|battle-hard",
   "export <file>",
   "project list|new <name>|load <name>|save [name]",
+  "ui [full|horror] [port]",
   "random start|stop|once [level]",
   "voice <file> [prompt|hook|punch|append]",
   "speak <file> [last|song|hook|punch]",
@@ -141,6 +154,9 @@ type StudioState = {
   currentVerseStart: number | null;
   project: ProjectState | null;
   projectPath: string;
+  uiServer: HttpServer | null;
+  uiUrl: string;
+  uiMode: "full" | "horror" | "";
   randomTimer: NodeJS.Timeout | null;
   randomLevel: RandomLevel;
   randomCount: number;
@@ -237,8 +253,9 @@ function printHelp() {
 Commands:
   help                              Show help
   config                            Show current config
+  lane set <hit|underground|battle> Apply lane defaults
   set <key> <value>                 Set config (prompt, energy, perspective, genre, structure,
-                                    engine, explicit, corny, syllables, rhyme, internal, wordplay,
+                                    lane, engine, rapmap, explicit, corny, syllables, rhyme, internal, wordplay,
                                     imagery, narrative, polish, gangster, idioms, homophones,
                                     originality, originality_threshold, style, model, reasoning_format,
                                     include_reasoning, reasoning_effort)
@@ -256,6 +273,7 @@ Commands:
   load <file>                       Load song lines from file
   save <file>                       Save current song
   export <file>                     Export Suno tags from current song
+  ui [full|horror] [port]           Open full or horrorcore web UI
   polish [ai|local] [rhyme <n>]      Polish current song lines
   fix fillers|nonhuman              Fix fillers or non-human lines
   rhyme sentence [count] [topic]    Generate full rhyme sentences
@@ -265,7 +283,7 @@ Commands:
   reference clear                   Clear reference hashes
   copy last|song|hook|punch|verse|line <n>|suno  Copy output to clipboard
   score [song|last|verse]           RapBots-style scoring summary
-  preset battle-hard                Apply aggressive battle preset
+  preset hit|underground|battle|battle-hard  Apply lane preset
   keep <n>|add|remove|list|clear    Mark lines to keep (skipped by polish/fix)
   target lock on|off                Auto-lock to last target until switched
   target set song|hook|punch        Set the current target
@@ -317,6 +335,7 @@ function isExplicitCommand(line: string): boolean {
     "score",
     "reference",
     "preset",
+    "lane",
     "diagnose",
     "line",
     "keep",
@@ -330,7 +349,9 @@ function isExplicitCommand(line: string): boolean {
     "voice",
     "speak",
     "project",
-    "random"
+    "random",
+    "ui",
+    "open"
   ]);
   return commands.has(cmd);
 }
@@ -512,6 +533,10 @@ function applyConfigNudges(state: StudioState, line: string): boolean {
 
 function inferCommand(line: string, state: StudioState): { command: string; reason: string } | null {
   const lower = line.toLowerCase();
+  const laneCue = detectLaneCue(line);
+  if (laneCue && laneCue !== state.config.lane) {
+    applyLaneStudioPreset(state, laneCue);
+  }
   if (state.targetLock && state.lastTarget) {
     if (isSmallTalk(line) || /\?/.test(line) || /^(why|how|what|who|where|when|can you|could you|do you)/i.test(lower)) {
       return null;
@@ -579,6 +604,12 @@ function inferCommand(line: string, state: StudioState): { command: string; reas
   if (/export|suno/i.test(lower)) {
     return { command: "export exports/latest_suno.txt", reason: "Detected export request" };
   }
+  if (/\b(open|launch|start)\b.*\b(horror|horrorcore)\b.*\bui\b/i.test(lower)) {
+    return { command: "ui horror", reason: "Detected horror UI launch request" };
+  }
+  if (/\b(open|launch|start)\b.*\b(web|browser|full|main)?\s*\bui\b|\bui\b.*\bopen\b/i.test(lower)) {
+    return { command: "ui", reason: "Detected UI launch request" };
+  }
   if (/copy|clipboard/i.test(lower)) {
     if (/hook/i.test(lower)) return { command: "copy hook", reason: "Detected copy hook request" };
     if (/punch/i.test(lower)) return { command: "copy punch", reason: "Detected copy punch request" };
@@ -589,6 +620,15 @@ function inferCommand(line: string, state: StudioState): { command: string; reas
   }
   if (/battle[-\s]?hard|battle preset|hard preset/i.test(lower)) {
     return { command: "preset battle-hard", reason: "Detected battle-hard preset" };
+  }
+  if (/\bpreset\b.*\bhit\b/i.test(lower)) {
+    return { command: "preset hit", reason: "Detected hit preset" };
+  }
+  if (/\bpreset\b.*\bunderground\b/i.test(lower)) {
+    return { command: "preset underground", reason: "Detected underground preset" };
+  }
+  if (/\bpreset\b.*\bbattle\b/i.test(lower)) {
+    return { command: "preset battle", reason: "Detected battle preset" };
   }
   if (/score|grade|rating|quality/i.test(lower)) {
     if (/verse/i.test(lower)) return { command: "score verse", reason: "Detected verse score request" };
@@ -631,6 +671,11 @@ function normalizeRouterCommand(cmd: string): string | null {
   cleaned = cleaned.replace(/^command\s*:\s*/i, "");
   if (!cleaned || cleaned.toLowerCase() === "none") return null;
   if (/[;&|><`]/.test(cleaned)) return null;
+  if (/^open\s+(?:full\s+ui|main\s+ui|horror(?:core)?\s+ui|ui)(?:\s+\d+)?$/i.test(cleaned)) {
+    cleaned = cleaned.replace(/^open\s+/i, "");
+    if (/^horror(?:core)?\s+ui/i.test(cleaned)) cleaned = cleaned.replace(/^horror(?:core)?\s+ui/i, "ui horror");
+    else if (/^(?:full|main)\s+ui/i.test(cleaned)) cleaned = cleaned.replace(/^(?:full|main)\s+ui/i, "ui");
+  }
   const first = cleaned.split(/\s+/)[0]?.toLowerCase();
   const allowed = new Set([
     "gen",
@@ -651,7 +696,9 @@ function normalizeRouterCommand(cmd: string): string | null {
     "config",
     "models",
     "mode",
-    "chat"
+    "chat",
+    "ui",
+    "open"
   ]);
   if (!allowed.has(first)) return null;
   return cleaned;
@@ -685,12 +732,14 @@ async function inferCommandWithAI(state: StudioState, line: string): Promise<{ c
 
 function printConfig(cfg: Config, model: string) {
   const view = {
+    lane: cfg.lane,
     prompt: cfg.prompt,
     energy: cfg.energy,
     perspective: cfg.perspective,
     genre: cfg.genre,
     structure: cfg.structure,
     engine: cfg.engine,
+    rapMap: cfg.rapMap,
     explicit: cfg.explicit,
     cornyFilter: cfg.cornyFilter,
     originalityGuard: cfg.originalityGuard,
@@ -702,6 +751,46 @@ function printConfig(cfg: Config, model: string) {
     model
   };
   console.log(JSON.stringify(view, null, 2));
+}
+
+function parseUiPort(rest: string): number | undefined {
+  const match = String(rest || "").trim().match(/(\d{2,5})$/);
+  if (!match) return undefined;
+  const port = Number(match[1]);
+  if (!Number.isFinite(port) || port < 1 || port > 65535) return undefined;
+  return port;
+}
+
+function parseUiLaunch(rest: string): { mode: "full" | "horror"; port?: number } {
+  const lower = String(rest || "").trim().toLowerCase();
+  const port = parseUiPort(rest);
+  if (/^horror(?:core)?\b/.test(lower)) return { mode: "horror", port };
+  return { mode: "full", port };
+}
+
+async function openUiFromStudio(state: StudioState, rest = "") {
+  const launch = parseUiLaunch(rest);
+  if (state.uiServer && state.uiUrl && state.uiMode === launch.mode) {
+    success("UI already running: " + state.uiUrl);
+    return;
+  }
+  if (state.uiServer && state.uiMode !== launch.mode) {
+    state.uiServer.close();
+    state.uiServer = null;
+    state.uiUrl = "";
+    state.uiMode = "";
+  }
+  try {
+    const launched = launch.mode === "horror"
+      ? await startHorrorcoreUi({ model: state.model, port: launch.port, open: true })
+      : await startBarzUi({ model: state.model, port: launch.port, open: true });
+    state.uiServer = launched.server;
+    state.uiUrl = launched.url;
+    state.uiMode = launch.mode;
+    success((launch.mode === "horror" ? "Horrorcore" : "Full") + " UI opened: " + launched.url);
+  } catch (err) {
+    uiError("UI launch failed: " + (err as Error).message);
+  }
 }
 
 function printLines(lines: string[], keepLines?: Set<number>) {
@@ -952,6 +1041,23 @@ function syncProject(state: StudioState) {
   saveProject(state.project, state.projectPath);
 }
 
+function clearSessionPassOverride() {
+  delete process.env.BARZ_MULTI_PASS;
+  delete process.env.ACLI_MULTI_PASS;
+}
+
+function applyLaneStudioPreset(state: StudioState, laneValue: string, hard = false) {
+  const lane = normalizeLane(laneValue, state.config.lane);
+  applyLanePreset(state.config, state.hook, state.punch, lane);
+  if (hard) {
+    const passes = String(LANE_DEFAULT_MULTI_PASS.battle);
+    process.env.BARZ_MULTI_PASS = passes;
+    process.env.ACLI_MULTI_PASS = passes;
+  } else {
+    clearSessionPassOverride();
+  }
+}
+
 function reportUsage(state: StudioState, usage: TokenUsage) {
   const model = state.model;
   const contextLimit = inferContextLimit(model);
@@ -979,18 +1085,16 @@ function reportUsage(state: StudioState, usage: TokenUsage) {
 
 function buildSongLocal(cfg: Config): string[] {
   const sections = buildStructure(cfg.structure);
+  const blueprint = buildSongBlueprint(cfg, sections);
   const seed = hashString(cfg.prompt + Date.now());
   const rng = mulberry32(seed);
   const output: string[] = [];
-  const title = cfg.prompt ? cfg.prompt.split(/\s+/).slice(0, 6).join(" ") : "Untitled Draft";
+  const title = blueprint.titleConcept || (cfg.prompt ? cfg.prompt.split(/\s+/).slice(0, 6).join(" ") : "Untitled Draft");
   output.push("Title: " + title);
   output.push("");
   for (const section of sections) {
     output.push("[" + section.name + "]");
-    let lines = generateSectionLocal(section, cfg, rng);
-    if (/^verse/i.test(section.name) && cfg.syllableTarget.enabled) {
-      lines = enforceVerseSyllableGroups(lines, cfg, rng);
-    }
+    let lines = generateSectionLocal(section, cfg, rng, blueprint);
     lines = sanitizeGeneratedLinesArray(lines, cfg);
     output.push(...lines);
     output.push("");
@@ -1048,7 +1152,10 @@ async function generateHook(state: StudioState, mode: string) {
       text = await generateHookGroq(state.hook, state.config, state.model, (usage) => mergeUsage(usageBatch, usage));
     }
   }
-  if (!text) text = localGenerateHook(state.hook, state.config);
+  if (!text) {
+    const blueprint = buildSongBlueprint({ ...state.config, prompt: state.hook.theme || state.config.prompt }, [{ name: "Hook", lines: state.hook.bars }]);
+    text = localGenerateHook(state.hook, state.config, blueprint);
+  }
   state.lastHook = text.trim();
   state.lastOutput = state.lastHook;
   if (usageBatch.totalTokens > 0) {
@@ -1074,7 +1181,10 @@ async function generatePunch(state: StudioState, mode: string) {
       text = await generatePunchGroq(state.punch, state.config, state.model, (usage) => mergeUsage(usageBatch, usage));
     }
   }
-  if (!text) text = localGeneratePunchlines(state.punch, state.config);
+  if (!text) {
+    const blueprint = buildSongBlueprint({ ...state.config, prompt: state.punch.topic || state.config.prompt }, [{ name: "Verse 1", lines: state.punch.count + 1 }]);
+    text = localGeneratePunchlines(state.punch, state.config, blueprint);
+  }
   state.lastPunch = text.trim();
   state.lastOutput = state.lastPunch;
   if (usageBatch.totalTokens > 0) {
@@ -1164,6 +1274,10 @@ function setConfigValue(state: StudioState, key: string, value: string) {
     state.config.prompt = value;
     return;
   }
+  if (lower === "lane") {
+    applyLaneStudioPreset(state, value);
+    return;
+  }
   if (lower === "energy") {
     state.config.energy = value as Config["energy"];
     return;
@@ -1178,6 +1292,10 @@ function setConfigValue(state: StudioState, key: string, value: string) {
   }
   if (lower === "structure") {
     state.config.structure = value as Config["structure"];
+    return;
+  }
+  if (lower === "rapmap" || lower === "rap_map" || lower === "rap-map") {
+    state.config.rapMap = value || "";
     return;
   }
   if (lower === "engine") {
@@ -1382,27 +1500,7 @@ function resolveCopyText(state: StudioState, arg: string): { text: string; label
 }
 
 function applyBattleHardPreset(state: StudioState) {
-  state.config.energy = "intense";
-  state.config.perspective = "first";
-  state.config.genre = state.config.genre || "hip hop";
-  state.config.engine = "rapbots";
-  state.config.explicit = true;
-  state.config.cornyFilter = true;
-  state.config.originalityGuard = true;
-  state.config.originalityThreshold = Math.min(0.8, Math.max(0.6, state.config.originalityThreshold || 0.7));
-  state.config.syllableTarget.enabled = true;
-  state.config.syllableTarget.count = 12;
-  state.config.sliders.rhymeDensity = 92;
-  state.config.sliders.internalDensity = 88;
-  state.config.sliders.wordplayDensity = 86;
-  state.config.sliders.imageryIntensity = 68;
-  state.config.sliders.narrativeComplexity = 55;
-  state.config.sliders.polishIntensity = 90;
-  state.config.sliders.gangsterMeter = 70;
-  state.config.sliders.idiomIntensity = 25;
-  state.config.sliders.homophoneIntensity = 35;
-  process.env.BARZ_MULTI_PASS = "5";
-  process.env.ACLI_MULTI_PASS = "5";
+  applyLaneStudioPreset(state, "battle", true);
 }
 
 let stickyActive = false;
@@ -1696,6 +1794,9 @@ export async function runStudio(options: { model: string; project?: string }) {
     currentVerseStart: null,
     project: null,
     projectPath: "",
+    uiServer: null,
+    uiUrl: "",
+    uiMode: "",
     randomTimer: null,
   randomLevel: "random",
   randomCount: 1,
@@ -1824,6 +1925,14 @@ export async function runStudio(options: { model: string; project?: string }) {
     prompt();
     return;
   }
+    if (/^(?:ui(?:\s+.*)?|open\s+(?:full\s+ui|main\s+ui|horror(?:core)?\s+ui|ui)(?:\s+\d+)?)$/i.test(line)) {
+      const rest = line.startsWith("open ")
+        ? line.slice(5).trim().replace(/^(?:full|main)\s+ui\s*/i, "").replace(/^horror(?:core)?\s+ui\s*/i, "horror ").replace(/^ui\s*/i, "")
+        : line.slice(2).trim();
+      await openUiFromStudio(state, rest);
+      prompt();
+      return;
+    }
     if (line.startsWith("chat")) {
       const rest = line.slice(4).trim();
       if (rest === "on") {
@@ -1880,6 +1989,26 @@ export async function runStudio(options: { model: string; project?: string }) {
       prompt();
       return;
     }
+    if (line.startsWith("lane ")) {
+      const parts = line.split(/\s+/);
+      if ((parts[1] || "").toLowerCase() !== "set" || !parts[2]) {
+        warn("Usage: lane set hit|underground|battle");
+        prompt();
+        return;
+      }
+      const laneRaw = (parts[2] || "").toLowerCase();
+      if (!["hit", "underground", "battle"].includes(laneRaw)) {
+        warn("Lane must be hit, underground, or battle.");
+        prompt();
+        return;
+      }
+      const lane = laneRaw as Config["lane"];
+      applyLaneStudioPreset(state, lane);
+      syncProject(state);
+      success("Lane set: " + lane + ".");
+      prompt();
+      return;
+    }
     if (line.startsWith("disstrack")) {
       const rest = line.slice("disstrack".length).trim();
       const parsed = parseDisstrackArgs(rest);
@@ -1888,9 +2017,8 @@ export async function runStudio(options: { model: string; project?: string }) {
         prompt();
         return;
       }
+      applyLaneStudioPreset(state, "battle");
       state.config.prompt = buildDisstrackPrompt(parsed.name, parsed.details, parsed.fields);
-      state.config.energy = "intense";
-      state.config.perspective = "first";
       state.lastTarget = "song";
       rl.pause();
       const spinner = startSpinner("Generating diss track");
@@ -2153,19 +2281,31 @@ export async function runStudio(options: { model: string; project?: string }) {
         prompt();
         return;
       }
-      const score = computeRapbotsScore(lines);
+      const score = computeLaneScore(lines, state.config);
       console.log(JSON.stringify(score, null, 2));
       prompt();
       return;
     }
     if (line.startsWith("preset")) {
       const rest = line.slice("preset".length).trim().toLowerCase();
-      if (rest === "battle-hard" || rest === "battle" || rest === "hard") {
+      if (rest === "battle-hard" || rest === "hard") {
         applyBattleHardPreset(state);
         syncProject(state);
-        success("Preset applied: battle-hard (multi-pass 5).");
+        success("Preset applied: battle-hard (multi-pass " + LANE_DEFAULT_MULTI_PASS.battle + ").");
+      } else if (rest === "battle") {
+        applyLaneStudioPreset(state, "battle");
+        syncProject(state);
+        success("Preset applied: battle.");
+      } else if (rest === "hit") {
+        applyLaneStudioPreset(state, "hit");
+        syncProject(state);
+        success("Preset applied: hit.");
+      } else if (rest === "underground") {
+        applyLaneStudioPreset(state, "underground");
+        syncProject(state);
+        success("Preset applied: underground.");
       } else {
-        warn("Usage: preset battle-hard");
+        warn("Usage: preset hit|underground|battle|battle-hard");
       }
       prompt();
       return;
@@ -2667,6 +2807,10 @@ export async function runStudio(options: { model: string; project?: string }) {
       input.setRawMode(false);
     }
     stopRandomWords(state);
+    if (state.uiServer) {
+      state.uiServer.close();
+      state.uiServer = null;
+    }
     success("Studio closed.");
     process.exit(0);
   });

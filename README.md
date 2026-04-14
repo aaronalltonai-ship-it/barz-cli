@@ -64,6 +64,11 @@ Interactive studio mode:
 node dist/index.js studio
 ```
 
+Horrorcore web UI:
+```bash
+node dist/index.js horror-ui
+```
+
 List all available Groq models (from your API account):
 ```bash
 node dist/index.js models

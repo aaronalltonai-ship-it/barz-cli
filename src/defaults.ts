@@ -1,12 +1,14 @@
 import { Config, HookContext, PunchContext } from "./types";
 
 export const DEFAULT_CONFIG: Config = {
+  lane: "underground",
   prompt: "high-stakes focus, hunger, and clarity",
   energy: "intense",
   perspective: "introspective",
   genre: "hip hop",
   structure: "v1-h-v2-h-outro",
   engine: "rapbots",
+  rapMap: "",
   explicit: true,
   cornyFilter: true,
   originalityGuard: true,

@@ -7,6 +7,7 @@ export type Perspective =
   | "confessional"
   | "observational";
 export type EngineMode = "barz" | "rapbots";
+export type Lane = "hit" | "underground" | "battle";
 
 export type Structure =
   | "v1-h-v2-h-v3-h"
@@ -55,12 +56,14 @@ export type ReasoningControls = {
 };
 
 export type Config = {
+  lane: Lane;
   prompt: string;
   energy: Energy;
   perspective: Perspective;
   genre: string;
   structure: Structure;
   engine: EngineMode;
+  rapMap: string;
   explicit: boolean;
   cornyFilter: boolean;
   originalityGuard: boolean;

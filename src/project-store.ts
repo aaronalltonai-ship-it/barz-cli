@@ -73,6 +73,7 @@ function ensureDefaults(project: ProjectState): ProjectState {
   if (!project.usage) project.usage = createTokenStats();
   if (typeof project.usage.costUsd !== "number") project.usage.costUsd = 0;
   if (!project.config.reasoning) project.config.reasoning = {};
+  if (!project.config.lane) project.config.lane = DEFAULT_CONFIG.lane;
   if (typeof project.config.originalityGuard !== "boolean") {
     project.config.originalityGuard = DEFAULT_CONFIG.originalityGuard;
   }

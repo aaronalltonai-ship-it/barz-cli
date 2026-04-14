@@ -1,5 +1,7 @@
 import { Config, HookContext, PunchContext } from "./types";
 import { isLineTooSimilar } from "./reference-guard";
+import { splitRhymeParts } from "./rhyme";
+import { SongBlueprint, buildLaneHookGuidance, buildLanePunchGuidance, laneStyleBrief } from "./lanes";
 
 export type Section = { name: string; lines: number };
 
@@ -35,7 +37,7 @@ export const GANGSTER_TOKENS: Record<string, string[]> = {
 };
 
 export const LINE_RHYME_BOOST = [
-  "cold gold", "bright night", "fast past", "clean dream", "stone tone", "flare stare"
+  "cold gold", "bright night", "fast past", "clean dream", "stone tone", "clear air"
 ];
 
 const SUNO_SFX = [
@@ -100,6 +102,19 @@ const AI_CLICHE_PHRASES = [
 const AI_CLICHE_REPLACEMENTS = [
   "porch light", "bus stop", "corner store", "parking lot", "front stoop",
   "back steps", "kitchen table", "laundry line", "handrail", "door chain"
+];
+
+const BATTLE_SAFETY_REPLACEMENTS: Array<[RegExp, string]> = [
+  [/\bkill(?:ing|ed|s)?\b/ig, "outclass"],
+  [/\bmurder(?:ing|ed|s)?\b/ig, "wash"],
+  [/\bshoot(?:ing|s)?\b/ig, "press"],
+  [/\bbullet(?:s)?\b/ig, "bar"],
+  [/\btrigger(?:ed|s)?\b/ig, "timing"],
+  [/\bcoffin\b/ig, "scoreboard"],
+  [/\bbodybag\b/ig, "backdrop"],
+  [/\bdead\b/ig, "done"],
+  [/\blynch(?:ed|ing)?\b/ig, "drag"],
+  [/\bhang(?:ing|s)?\b/ig, "stall"]
 ];
 
 const RHYME_SENTENCE_PAIRS: Array<[string, string]> = [
@@ -241,6 +256,18 @@ const STOPWORDS = new Set([
   "they", "them", "their", "theirs", "it", "its", "this", "that", "these", "those", "myself", "yourself", "ourselves"
 ]);
 
+const PRONOUN_HINTS = new Set([
+  "i", "im", "i'm", "ive", "i've", "you", "you're", "youre", "we", "we're", "were", "they", "they're", "he", "she",
+  "my", "your", "our", "their", "me", "us", "him", "her"
+]);
+
+const VERB_HINTS = new Set([
+  "am", "is", "are", "was", "were", "be", "been", "being", "do", "did", "does", "have", "has", "had", "get", "got",
+  "make", "made", "keep", "kept", "move", "moved", "stay", "stayed", "walk", "walked", "run", "ran", "stand", "stood",
+  "hold", "held", "take", "took", "see", "saw", "feel", "felt", "know", "knew", "want", "need", "stare", "glare",
+  "watch", "look", "hear", "say", "said", "tell", "told", "breathe", "breathed", "write", "wrote", "ride", "rode"
+]);
+
 export function hashString(input: string): number {
   let h = 2166136261;
   for (let i = 0; i < input.length; i += 1) {
@@ -337,6 +364,20 @@ export function enforceVerseSyllableGroups(lines: string[], ctx: Config, rng: ()
   return adjusted;
 }
 
+export function enforceRapMapSyllables(lines: string[], ctx: Config, rng: () => number): string[] {
+  const tokens = parseRapMap(ctx.rapMap);
+  if (!tokens.length) return lines;
+  const adjusted = lines.slice();
+  for (let i = 0; i < adjusted.length; i += 1) {
+    const line = adjusted[i];
+    if (!line || /^\[.*\]$/.test(line.trim())) continue;
+    const token = tokens[i % tokens.length];
+    if (!token || !token.syllables) continue;
+    adjusted[i] = adjustLineToSyllables(line, token.syllables, rng);
+  }
+  return adjusted;
+}
+
 export function isCorny(line: string): boolean {
   const lower = line.toLowerCase();
   return CORNY_PHRASES.some((phrase) => lower.includes(phrase));
@@ -357,12 +398,101 @@ export function isGenericLine(line: string): boolean {
   if (lower.includes("under neon")) return true;
   if (lower.includes("echoes")) return true;
   if (lower.includes("city lights")) return true;
+  if (lower.includes("all eyes on us")) return true;
+  if (lower.includes("we on the rise")) return true;
+  if (lower.includes("shine bright")) return true;
+  if (lower.includes("crowd goes wild")) return true;
+  if (lower.includes("all talk no action")) return true;
+  if (lower.includes("king of the game")) return true;
+  if (lower.includes("one hit wonder")) return true;
+  if (lower.includes("flash in the pan")) return true;
+  if (lower.includes("clean rebuttal")) return true;
+  if (lower.includes("sharp angle")) return true;
+  if (lower.includes("crowd can tell")) return true;
+  if (isRhymeStackLine(line)) return true;
+  return false;
+}
+
+function promptEchoTokens(text: string): string[] {
+  const words = normalizeLine(text)
+    .split(/\s+/)
+    .filter(Boolean)
+    .filter((word) => word.length >= 3)
+    .filter((word) => !STOPWORDS.has(word));
+  return Array.from(new Set(words));
+}
+
+const DANGLING_END_WORDS = new Set([
+  "a",
+  "an",
+  "the",
+  "my",
+  "your",
+  "our",
+  "their",
+  "his",
+  "her",
+  "its",
+  "this",
+  "that",
+  "these",
+  "those",
+  "to",
+  "for",
+  "with",
+  "from",
+  "into",
+  "onto",
+  "through",
+  "under",
+  "over",
+  "around",
+  "against",
+  "because",
+  "while",
+  "when",
+  "where",
+  "which",
+  "who",
+  "if",
+  "and",
+  "or",
+  "but",
+  "so"
+]);
+
+export function hasPlaceholderToken(line: string): boolean {
+  if (!line) return false;
+  if (/^\[.*\]$/.test(String(line).trim())) return false;
+  return /\[[^\]\n]{2,24}\]/.test(line);
+}
+
+function replacePlaceholderTokens(line: string, replacement: string): string {
+  return String(line || "")
+    .replace(/\[[^\]\n]{2,24}\]/g, replacement)
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+export function isPromptEchoLine(line: string, prompt: string): boolean {
+  const promptTokens = promptEchoTokens(prompt);
+  if (promptTokens.length < 2) return false;
+  const lineTokens = promptEchoTokens(line);
+  if (lineTokens.length < 2) return false;
+  const promptPhrase = promptTokens.join(" ");
+  const linePhrase = normalizeLine(line);
+  const matchCount = promptTokens.filter((word) => lineTokens.includes(word)).length;
+  const coverage = matchCount / promptTokens.length;
+  const extraWords = Math.max(0, lineTokens.length - matchCount);
+  if (linePhrase.includes(promptPhrase) && extraWords <= 4) return true;
+  if (coverage >= 0.8 && extraWords <= 3) return true;
+  if (coverage === 1 && lineTokens.length <= promptTokens.length + 4) return true;
   return false;
 }
 
 export function shouldRejectLine(line: string, ctx: Config): boolean {
   if (!ctx.cornyFilter) return false;
-  return isCorny(line) || isAIClicheLine(line) || isGenericLine(line);
+  return isCorny(line) || isAIClicheLine(line) || isGenericLine(line) || isPromptEchoLine(line, ctx.prompt);
 }
 
 export function replaceAICliches(line: string, intensity = 80): string {
@@ -385,9 +515,149 @@ export function lineHasGroundedDetail(line: string): boolean {
   return GROUNDED_TOKENS.some((token) => lower.includes(token));
 }
 
+export function isIncompleteBar(line: string): boolean {
+  const trimmed = String(line || "").trim();
+  if (!trimmed) return false;
+  if (/^\[.*\]$/.test(trimmed)) return false;
+  const words = normalizeLine(trimmed).split(/\s+/).filter(Boolean);
+  if (!words.length) return false;
+  const lastWord = words[words.length - 1] || "";
+  const tailSegment = trimmed.split(/[,:;]/).map((part) => part.trim()).filter(Boolean).pop() || "";
+  if (DANGLING_END_WORDS.has(lastWord)) return true;
+  if (/[:;,\-]\s*$/.test(trimmed)) return true;
+  if (tailSegment && /[,:;]/.test(trimmed)) {
+    const tailWords = normalizeLine(tailSegment).split(/\s+/).filter(Boolean);
+    if (tailWords.length <= 4 && !hasVerbOrPronoun(tailSegment)) return true;
+  }
+  if (words.length >= 7 && lastWord.length <= 2) return true;
+  return false;
+}
+
 function countContentWords(line: string): number {
   const words = normalizeLine(line).split(/\s+/).filter(Boolean);
   return words.filter((word) => !STOPWORDS.has(word)).length;
+}
+
+function hasVerbOrPronoun(line: string): boolean {
+  const cleaned = normalizeLine(line);
+  if (!cleaned) return false;
+  const words = cleaned.split(/\s+/).filter(Boolean);
+  for (const word of words) {
+    if (PRONOUN_HINTS.has(word) || VERB_HINTS.has(word)) return true;
+    if (/(ed|ing)$/.test(word)) return true;
+  }
+  return false;
+}
+
+type RapMapToken = { syllables: number; rhyme: string };
+
+export function parseRapMap(pattern: string): RapMapToken[] {
+  const raw = String(pattern || "").trim();
+  if (!raw) return [];
+  const spaced = /[\s,|]+/.test(raw);
+  const tokens: string[] = [];
+  if (!spaced) {
+    const matches = raw.match(/(\d+|[.]+)[a-zA-Z]/g);
+    if (matches && matches.length) {
+      tokens.push(...matches);
+    } else {
+      tokens.push(raw);
+    }
+  } else {
+    tokens.push(...raw.split(/[\s,|]+/).filter(Boolean));
+  }
+  const parsed: RapMapToken[] = [];
+  tokens.forEach((token) => {
+    const letters = token.match(/[a-zA-Z]/);
+    const rhyme = letters ? letters[0].toLowerCase() : "a";
+    const digits = token.match(/\d+/);
+    let syllables = digits ? Number(digits[0]) : 0;
+    if (!syllables || Number.isNaN(syllables)) {
+      const dotCount = (token.match(/\./g) || []).length;
+      syllables = dotCount;
+    }
+    if (!syllables || syllables < 1) return;
+    parsed.push({ syllables, rhyme });
+  });
+  return parsed;
+}
+
+function lastWordFromLine(line: string): string {
+  const cleaned = line.replace(/[^a-z0-9'\s-]/gi, " ").trim();
+  if (!cleaned) return "";
+  const parts = cleaned.split(/\s+/);
+  return parts[parts.length - 1] || "";
+}
+
+function rapMapRhymeRatio(lines: string[], pattern: string): number | null {
+  const tokens = parseRapMap(pattern);
+  if (!tokens.length) return null;
+  const content = lines
+    .map((line) => String(line || "").trim())
+    .filter(Boolean)
+    .filter((line) => !/^\[.*\]$/.test(line));
+  if (!content.length) return null;
+  const groupCounts: Record<string, Record<string, number>> = {};
+  const lineKeys: Array<{ rhyme: string; key: string }> = [];
+  content.forEach((line, idx) => {
+    const token = tokens[idx % tokens.length];
+    const rhyme = token.rhyme || "a";
+    const last = lastWordFromLine(line);
+    const parts = splitRhymeParts(last);
+    const key = parts?.nearKey || parts?.exactKey || "";
+    if (!groupCounts[rhyme]) groupCounts[rhyme] = {};
+    if (key) groupCounts[rhyme][key] = (groupCounts[rhyme][key] || 0) + 1;
+    lineKeys.push({ rhyme, key });
+  });
+  const groupBest: Record<string, string> = {};
+  Object.keys(groupCounts).forEach((rhyme) => {
+    const entries = groupCounts[rhyme];
+    let bestKey = "";
+    let bestCount = 0;
+    Object.keys(entries).forEach((key) => {
+      const count = entries[key];
+      if (count > bestCount) {
+        bestCount = count;
+        bestKey = key;
+      }
+    });
+    if (bestKey) groupBest[rhyme] = bestKey;
+  });
+  let total = 0;
+  let matched = 0;
+  lineKeys.forEach((row) => {
+    if (!row.key) return;
+    total += 1;
+    if (row.key === groupBest[row.rhyme]) matched += 1;
+  });
+  if (!total) return 0;
+  return matched / total;
+}
+
+export function isRhymeStackLine(line: string): boolean {
+  const cleaned = normalizeLine(line);
+  if (!cleaned) return false;
+  const words = cleaned.split(/\s+/).filter(Boolean);
+  if (words.length < 3) return false;
+  const contentWords = words.filter((word) => !STOPWORDS.has(word));
+  if (contentWords.length < 3) return false;
+  const rhymeKeys: string[] = [];
+  contentWords.forEach((word) => {
+    const parts = splitRhymeParts(word);
+    if (parts && parts.nearKey) rhymeKeys.push(parts.nearKey);
+  });
+  if (rhymeKeys.length < 3) return false;
+  const counts: Record<string, number> = {};
+  rhymeKeys.forEach((key) => {
+    counts[key] = (counts[key] || 0) + 1;
+  });
+  const max = Math.max(...Object.values(counts));
+  const ratio = max / rhymeKeys.length;
+  const shortLine = words.length <= 6;
+  const verbOrPronoun = hasVerbOrPronoun(line);
+  if (ratio >= 0.7 && (shortLine || !verbOrPronoun)) return true;
+  if (ratio >= 0.6 && !verbOrPronoun) return true;
+  return false;
 }
 
 function shouldAddRhymeBoost(line: string, ctx: Config): boolean {
@@ -476,7 +746,12 @@ function maybeAddHomophone(line: string, ctx: Config, seedKey: string) {
 export function scrubLine(line: string, ctx: Config): string {
   let updated = line;
   if (isAIClicheLine(updated)) updated = replaceAICliches(updated, 90);
-  if (ctx.cornyFilter && (isGenericLine(updated) || isAIClicheLine(updated))) {
+  const shouldAddGroundedDetail =
+    ctx.cornyFilter &&
+    (isGenericLine(updated) || isAIClicheLine(updated)) &&
+    !lineHasGroundedDetail(updated) &&
+    countContentWords(updated) <= 7;
+  if (shouldAddGroundedDetail) {
     updated = addGroundedDetail(updated, updated + "detail", true);
   }
   if (ctx.cornyFilter && isGenericLine(updated)) updated = humanizeTemplateLine(updated);
@@ -488,8 +763,10 @@ export function scrubLine(line: string, ctx: Config): string {
       }
     });
   }
-  updated = maybeAddIdiom(updated, ctx, updated + "idiom");
-  updated = maybeAddHomophone(updated, ctx, updated + "homo");
+  const canAddIdiom = ctx.sliders.idiomIntensity >= 70 && (isGenericLine(updated) || isCorny(updated));
+  const canAddHomophone = ctx.sliders.homophoneIntensity >= 70 && !lineHasGroundedDetail(updated);
+  if (canAddIdiom) updated = maybeAddIdiom(updated, ctx, updated + "idiom");
+  if (canAddHomophone) updated = maybeAddHomophone(updated, ctx, updated + "homo");
   updated = enforceOriginality(updated, ctx);
   return updated;
 }
@@ -526,47 +803,48 @@ export function generateRhymeSentences(count: number, ctx: Config, topic = ""): 
   return out;
 }
 
-export function generateLines(count: number, ctx: Config, rng: () => number): string[] {
-  const starters = [
-    "I step off the curb with", "We count it careful with", "This block feels",
-    "I sketch the margin with", "We hold the pace with", "I keep receipts with"
-  ];
-  const enders = [
-    "by the back steps", "before the day shift", "through the loud calm",
-    "with the door still cracked", "when the bus hissed", "under porch light"
-  ];
-  const rhymePhrases = {
-    low: ["slow roll", "soft tone", "low road", "still feel"],
-    mid: ["cold gold", "bright night", "fast past", "clean dream"],
-    high: ["clock lock pop", "stone tone grown", "flare stare prayer", "lines shine spine"]
-  };
-  const imageryPhrases = {
-    low: ["bus stop", "quiet corner", "late bus"],
-    mid: ["porch light", "corner store", "parking lot"],
-    high: ["front steps", "stairwell hush", "back alley rain"]
-  };
-
-  const rhymeBucket = densityBucket(ctx.sliders.rhymeDensity);
-  const imageryBucket = densityBucket(ctx.sliders.imageryIntensity);
-  const gangsterBucket = densityBucket(ctx.sliders.gangsterMeter || 0);
+export function generateLines(count: number, ctx: Config, rng: () => number, blueprint?: SongBlueprint, sectionName?: string): string[] {
+  if (/^hook/i.test(sectionName || "")) {
+    const hookText = localGenerateHook({
+      theme: blueprint?.hookAnchor || ctx.prompt || "confidence",
+      keywords: (blueprint?.phraseBank || []).slice(0, 4).join(", "),
+      mood: ctx.lane === "hit" ? "uplift" : ctx.lane === "battle" ? "intense" : "intense",
+      bars: count,
+      callResponse: ctx.lane !== "underground"
+    }, ctx, blueprint);
+    return hookText.split(/\r?\n/).filter(Boolean);
+  }
+  const scenePool = ctx.lane === "hit"
+    ? ["when the whole room lifts", "when the lights come up", "when the chorus hits", "when the drums come in"]
+    : ctx.lane === "battle"
+      ? ["when the front row locks in", "when the whole crowd shifts", "when the room goes still", "under cold lights"]
+      : ["by the corner store", "under the kitchen light", "before the day shift", "when the bus stop hums", "on the front steps"];
+  const templates = ctx.lane === "hit"
+    ? [
+        (cue: string, scene: string) => "I send " + cue + " through the room " + scene,
+        (cue: string, scene: string) => sentenceCase(cue) + " stays in the air " + scene,
+        (cue: string, scene: string) => "I let " + cue + " linger " + scene
+      ]
+    : ctx.lane === "battle"
+      ? [
+          (cue: string, scene: string) => "I leave " + cue + " in the room " + scene,
+          (cue: string, scene: string) => "You hear " + cue + " once " + scene,
+          (cue: string, scene: string) => "I hold " + cue + " steady " + scene
+        ]
+      : [
+          (cue: string, scene: string) => "I leave " + cue + " there " + scene,
+          (cue: string, scene: string) => sentenceCase(cue) + " stays with me " + scene,
+          (cue: string, scene: string) => "I carry " + cue + " home " + scene
+        ];
   const lines: string[] = [];
   for (let i = 0; i < count; i += 1) {
     let line = "";
     let attempts = 0;
     do {
-      const anchor = pick(starters, rng);
-      const rhyme = pick(rhymePhrases[rhymeBucket], rng);
-      const image = pick(imageryPhrases[imageryBucket], rng);
-      const ending = pick(enders, rng);
-      const promptTag = (i % 4 === 0 && ctx.prompt) ? " (" + ctx.prompt + ")" : "";
-      const gang = ctx.sliders.gangsterMeter >= 40 ? pick(GANGSTER_TOKENS[gangsterBucket], rng) : "";
-      const gangClause = gang ? (ctx.sliders.gangsterMeter >= 70 ? ", " + gang : " " + gang) : "";
-      line = anchor + " " + rhyme + ", " + image + ", " + ending + gangClause + promptTag;
+      const cue = compactHookCue(phraseCue(blueprint, i) || ctx.prompt || "", ctx.prompt || "focus", 2) || "focus";
+      line = pick(templates, rng)(cue, pick(scenePool, rng));
       attempts += 1;
     } while (shouldRejectLine(line, ctx) && attempts < 8);
-    if (ctx.syllableTarget && ctx.syllableTarget.enabled) {
-      line = adjustLineToSyllables(line, ctx.syllableTarget.count, rng);
-    }
     lines.push(scrubLine(line, ctx));
   }
   return lines;
@@ -579,60 +857,95 @@ function buildVerseTemplate(count: number): string[] {
   return template.slice(0, count);
 }
 
-export function generateVerseLines(count: number, ctx: Config, rng: () => number): string[] {
-  const setupStarters = [
-    "I check the lock with", "I read the receipts with", "I set my pace with", "I keep the quiet with"
-  ];
-  const detailStarters = [
-    "Porch light hits", "Floorboards hum with", "The corner store knows", "My pockets carry", "The handrail keeps"
-  ];
-  const punchStarters = ["That's why I", "So when it hits, I", "That's how I", "So every time, I"];
-  const enders = [
-    "by the front steps", "by the kitchen sink", "over the fence",
-    "before the day shift", "when the bus hissed", "under porch light"
-  ];
-  const rhymePhrases = {
-    low: ["slow roll", "soft tone", "low road", "still feel"],
-    mid: ["cold gold", "bright night", "fast past", "clean dream"],
-    high: ["clock lock pop", "stone tone grown", "flare stare prayer", "lines shine spine"]
-  };
-  const imageryPhrases = {
-    low: ["bus pass", "door chain", "front steps", "kitchen clock"],
-    mid: ["corner store", "laundry line", "parking lot", "stairwell", "handrail"],
-    high: ["back alley rain", "garage light", "side street wind", "storm drain", "back stair"]
-  };
-
+export function generateVerseLines(
+  count: number,
+  ctx: Config,
+  rng: () => number,
+  blueprint?: SongBlueprint,
+  sectionName?: string
+): string[] {
   const template = buildVerseTemplate(count);
-  const rhymeBucket = densityBucket(ctx.sliders.rhymeDensity);
-  const imageryBucket = densityBucket(ctx.sliders.imageryIntensity);
-  const gangsterBucket = densityBucket(ctx.sliders.gangsterMeter || 0);
+  const scenePool = ctx.lane === "hit"
+    ? ["the packed floor opens up", "the lights come up", "the chorus finds the room", "the drums line everybody up"]
+    : ctx.lane === "battle"
+      ? ["the front row goes quiet", "the whole crowd catches the slip", "the room hears the angle crack", "the lights hit your name"]
+      : ["the stairwell starts talking back", "the bus stop hums under me", "the corner store keeps watching", "the kitchen light won't let me rest", "the day shift creeps up early"];
+  const cueFallback = ctx.lane === "battle" ? "your angle" : ctx.lane === "hit" ? "the hook" : "the pressure";
   const lines: string[] = [];
   template.forEach((slot, i) => {
     let line = "";
     let attempts = 0;
     do {
-      const rhyme = pick(rhymePhrases[rhymeBucket], rng);
-      const image = pick(imageryPhrases[imageryBucket], rng);
-      const ending = pick(enders, rng);
-      const promptTag = (i % 4 === 0 && ctx.prompt) ? " (" + ctx.prompt + ")" : "";
+      const cue = compactHookCue(phraseCue(blueprint, i) || ctx.prompt || "", cueFallback, 2) || cueFallback;
+      const scene = pick(scenePool, rng);
       if (slot === "setup") {
-        line = pick(setupStarters, rng) + " " + rhyme + ", " + image + ", " + ending + promptTag;
+        if (ctx.lane === "hit") {
+          line = pick([
+            "I walk in with " + cue + " and " + scene,
+            "The second " + cue + " lands, " + scene,
+            "I keep " + cue + " high until " + scene
+          ], rng);
+        } else if (ctx.lane === "battle") {
+          line = pick([
+            "You brought " + cue + " to the stage, but " + scene,
+            "I hear " + cue + " in your voice and " + scene,
+            "You lean on " + cue + ", but " + scene
+          ], rng);
+        } else {
+          line = pick([
+            "I keep " + cue + " folded while " + scene,
+            "I carry " + cue + " through the block and " + scene,
+            "I count " + cue + " twice before " + scene
+          ], rng);
+        }
       } else if (slot === "detail") {
-        line = pick(detailStarters, rng) + " " + image + ", " + rhyme + ", " + ending + promptTag;
+        if (ctx.lane === "hit") {
+          line = pick([
+            sentenceCase(cue) + " circles back and " + scene,
+            "The beat opens wide, " + cue + " comes back, and " + scene,
+            "I let " + cue + " breathe while " + scene
+          ], rng);
+        } else if (ctx.lane === "battle") {
+          line = pick([
+            "I let the rebuttal breathe, and " + cue + " folds before the next bar lands",
+            "By the time " + scene + ", " + cue + " already sounds thin",
+            "The room clocks the slip, and " + cue + " never gets its weight back"
+          ], rng);
+        } else {
+          line = pick([
+            "The room remembers " + cue + ", and " + scene,
+            sentenceCase(cue) + " stays heavy in my pocket while " + scene,
+            "I hear the floor shift, and " + cue + " still follows me while " + scene
+          ], rng);
+        }
       } else {
-        line = pick(punchStarters, rng) + " " + rhyme + ", " + image + ", " + ending + promptTag;
-      }
-      if (ctx.sliders.gangsterMeter >= 40) {
-        const gang = pick(GANGSTER_TOKENS[gangsterBucket], rng);
-        if (gang) {
-          line = line.replace(/\s+$/g, "") + (ctx.sliders.gangsterMeter >= 70 ? ", " : " ") + gang;
+        if (ctx.lane === "hit") {
+          line = pick([
+            "When the hook returns, everybody says it like they need it",
+            "I leave one phrase in the air and let the whole room carry it",
+            "The last word sticks, and the floor answers right on cue"
+          ], rng);
+        } else if (ctx.lane === "battle") {
+          line = pick([
+            "I answer once, and the whole room knows whose voice kept its shape",
+            "You came to press the issue, I came to end the discussion clean",
+            "I do not need volume; I place the line where your stance cannot hide"
+          ], rng);
+        } else {
+          line = pick([
+            "Pressure made me precise, so I cut every wasted move before it lands",
+            "Hunger kept me awake, and clarity only showed up after the long shift",
+            "I do not talk big; I keep the line tight until the whole plan works"
+          ], rng);
         }
       }
       attempts += 1;
     } while (shouldRejectLine(line, ctx) && attempts < 8);
-    lines.push(scrubLine(line, ctx));
+    const cleaned = ctx.rapMap ? scrubLine(line, ctx) : adjustLineToSyllables(scrubLine(line, ctx), ctx.syllableTarget.count, rng);
+    lines.push(cleaned);
   });
-  return enforceVerseSyllableGroups(lines, ctx, rng);
+  if (ctx.rapMap) return enforceRapMapSyllables(lines, ctx, rng);
+  return lines;
 }
 
 export function buildStructure(structure: string): Section[] {
@@ -700,7 +1013,58 @@ function styleAnchorInline(ctx: Config): string {
   return "Style anchor: " + anchor + ". Match cadence, syntax, and rhyme density. Do not copy lines. ";
 }
 
-export function buildPrompt(ctx: Config, techniques: string[] = []): string {
+function blueprintPhraseBank(blueprint?: SongBlueprint): string {
+  if (!blueprint?.phraseBank?.length) return "";
+  return blueprint.phraseBank.slice(0, 6).join(", ");
+}
+
+function blueprintIntent(sectionName: string, blueprint?: SongBlueprint): string {
+  if (!blueprint) return "";
+  const verseMatch = sectionName.match(/verse\s*(\d+)/i);
+  if (verseMatch) {
+    const idx = Math.max(0, Number(verseMatch[1]) - 1);
+    return blueprint.verseIntents[idx] || blueprint.verseIntents[blueprint.verseIntents.length - 1] || "";
+  }
+  if (/hook/i.test(sectionName)) return "Make the hook anchor '" + blueprint.hookAnchor + "' feel inevitable.";
+  if (/bridge/i.test(sectionName)) return "Create contrast without leaving the song's core theme.";
+  if (/outro/i.test(sectionName)) return "Land the closing thought with a final image or rebuttal.";
+  return blueprint.verseIntents[0] || "";
+}
+
+function laneSafetyLine(ctx: Config): string {
+  if (ctx.lane === "battle") {
+    return "No threats, no hateful language, no slurs, and no placeholder tags. Keep it competitive and lyrical.";
+  }
+  return "Never quote or closely paraphrase any existing lyrics.";
+}
+
+function lanePromptClause(ctx: Config, blueprint?: SongBlueprint): string {
+  const parts = [
+    "Lane: " + ctx.lane + ".",
+    laneStyleBrief(ctx.lane)
+  ];
+  if (blueprint?.titleConcept) parts.push("Title concept: " + blueprint.titleConcept + ".");
+  if (blueprint?.hookAnchor) parts.push("Hook anchor: " + blueprint.hookAnchor + ".");
+  if (blueprint?.phraseBank?.length) parts.push("Phrase bank: " + blueprintPhraseBank(blueprint) + ".");
+  if (blueprint?.tonalGuardrails?.length) parts.push("Guardrails: " + blueprint.tonalGuardrails.join(" ") + ".");
+  return parts.join(" ");
+}
+
+function phraseCue(blueprint: SongBlueprint | undefined, index: number): string {
+  if (!blueprint?.phraseBank?.length) return "";
+  return blueprint.phraseBank[index % blueprint.phraseBank.length] || "";
+}
+
+function sanitizeBattleAggression(line: string): string {
+  let updated = line;
+  BATTLE_SAFETY_REPLACEMENTS.forEach(([pattern, replacement]) => {
+    updated = updated.replace(pattern, replacement);
+  });
+  updated = updated.replace(/\[SLUR\]/ig, "clown");
+  return updated;
+}
+
+export function buildPrompt(ctx: Config, techniques: string[] = [], blueprint?: SongBlueprint): string {
   const structureText = ctx.structure.split("-").join(" / ");
   const focus = techniques.length ? techniques.join(", ") : "None selected";
   return "Write a full rap song with this structure: " + structureText + ".\n\n" +
@@ -709,15 +1073,19 @@ export function buildPrompt(ctx: Config, techniques: string[] = []): string {
     "Energy: " + ctx.energy + "\n\n" +
     styleAnchorLine(ctx) +
     formatGenreInline(ctx) +
+    lanePromptClause(ctx, blueprint) + "\n\n" +
     "Lyricism focus: " + focus + "\n\n" +
     "Verse template: Setup / Detail / Detail / Punch (repeat).\n\n" +
+    (ctx.rapMap ? "Rapmap: " + ctx.rapMap + " (number = syllables, letter = rhyme scheme).\n\n" : "") +
     "Syllable rule: keep each 4-line block at the same syllable count.\n\n" +
     (ctx.syllableTarget.enabled ? "Target syllables per line: " + ctx.syllableTarget.count + ".\n\n" : "") +
     "Constraints:\n" +
     "- Avoid repeating the same line template.\n" +
     "- Keep imagery and phrasing varied across verses.\n" +
+    "- Never restate the prompt or hook anchor verbatim line after line.\n" +
+    "- Translate theme words into scenes, actions, and concrete nouns.\n" +
     "- Never quote or closely paraphrase any existing lyrics.\n" +
-    (ctx.explicit ? "- Explicit language allowed, but replace any slur with [SLUR].\n" : "- Keep language clean.\n") +
+    (ctx.explicit ? "- Profanity is allowed if it helps, but never use slurs or placeholder tags.\n" : "- Keep language clean.\n") +
     "\n" +
     "Slider targets (0-100):\n" +
     "- Rhyme density: " + ctx.sliders.rhymeDensity + "\n" +
@@ -732,61 +1100,81 @@ export function buildPrompt(ctx: Config, techniques: string[] = []): string {
     "- Keep the hook memorable and rhythmically tight.\n" +
     "- Maintain consistent theme.\n" +
     "- Deliver clean line breaks and end-stops where needed.\n" +
-    "- Never quote or closely paraphrase any existing lyrics.\n" +
+    "- " + laneSafetyLine(ctx) + "\n" +
     (ctx.cornyFilter ? "- Avoid corny or cliche lines.\n" : "") +
     "\n" +
     "Output a title, then sections labeled [Verse 1], [Hook], etc.";
 }
 
-export function buildSectionPrompt(section: Section, ctx: Config): string {
+export function buildSectionPrompt(section: Section, ctx: Config, blueprint?: SongBlueprint): string {
   const name = section.name;
   const lines = section.lines;
   const template = /^verse/i.test(name) ? "Use the verse template: Setup / Detail / Detail / Punch (repeat)." : "";
   const syllable = ctx.syllableTarget && ctx.syllableTarget.enabled
     ? "Target " + ctx.syllableTarget.count + " syllables per line. Keep each 4-line block at the same syllable count."
     : "Keep each 4-line block at the same syllable count.";
+  const rapmap = ctx.rapMap ? "Rapmap: " + ctx.rapMap + " (number = syllables, letter = rhyme scheme). Follow exactly. " : "";
   const corny = ctx.cornyFilter ? "Avoid corny or cliche lines." : "";
-  const explicit = ctx.explicit ? "Explicit language allowed, but replace any slur with [SLUR]." : "Keep language clean.";
+  const explicit = ctx.explicit
+    ? "Profanity is allowed if it helps, but never use slurs or placeholder tags."
+    : "Keep language clean.";
   const gangster = "Gangster meter: " + ctx.sliders.gangsterMeter + ". ";
+  const blueprintNote = blueprint
+    ? "Blueprint: " + blueprintIntent(name, blueprint) + " " + lanePromptClause(ctx, blueprint) + " "
+    : "";
   return "Write only the lines for [" + name + "]. " +
     "Total lines: " + lines + ". " +
     "Perspective: " + ctx.perspective + ". Energy: " + ctx.energy + ". " +
     "Prompt: " + (ctx.prompt || "(no prompt provided)") + ". " +
     styleAnchorInline(ctx) +
-    formatGenreInline(ctx) + gangster +
+    blueprintNote +
+    formatGenreInline(ctx) + gangster + rapmap +
     template + " " + syllable + " " + corny + " " + explicit + " " +
-    "Never quote or closely paraphrase any existing lyrics. " +
+    "No rhyme-word lists. Every line must be a complete bar with a clear action, image, or statement. " +
+    laneSafetyLine(ctx) + " " +
+    "Do not echo the prompt, hook anchor, or keyword list verbatim; turn them into fresh images, actions, and details. " +
     "Avoid AI-ish cliches (neon, chrome, city lights, midnight, haze, pulse). " +
     "Return only the lines, one per line. No labels, no numbering.";
 }
 
-export function buildHookPrompt(hookCtx: HookContext, ctx: Config): string {
+export function buildHookPrompt(hookCtx: HookContext, ctx: Config, blueprint?: SongBlueprint): string {
+  const hookGuidance = blueprint ? buildLaneHookGuidance(ctx.lane, blueprint) + " " : "";
   return "Write a rap hook (" + hookCtx.bars + " bars). " +
     "Theme: " + (hookCtx.theme || ctx.prompt || "confidence") + ". " +
     "Mood: " + hookCtx.mood + ". " +
     styleAnchorInline(ctx) +
+    lanePromptClause(ctx, blueprint) + " " +
     formatGenreInline(ctx) +
     "Gangster meter: " + ctx.sliders.gangsterMeter + ". " +
     (hookCtx.callResponse ? "Use call-and-response phrasing. " : "") +
     (hookCtx.keywords ? "Keywords: " + hookCtx.keywords + ". " : "") +
-    (ctx.explicit ? "Explicit language allowed, but replace any slur with [SLUR]. " : "Keep language clean. ") +
-    "Never quote or closely paraphrase any existing lyrics. " +
+    hookGuidance +
+    "Use the anchor phrase once or twice, then vary the surrounding language with scenes, actions, and payoff. " +
+    "Keep each bar concise, ideally around 6 to 10 words, with one strong idea per line. " +
+    "Do not paste the full theme text or keyword list back as entire bars. " +
+    (ctx.explicit ? "Profanity is allowed if it helps, but never use slurs or placeholder tags. " : "Keep language clean. ") +
+    "No rhyme-word lists. Every line must be a complete bar with a clear action, image, or statement. " +
+    laneSafetyLine(ctx) + " " +
     "Avoid AI-ish cliches (neon, chrome, city lights, midnight, haze, pulse). " +
     "Return only the hook lines, one per line. No labels.";
 }
 
-export function buildPunchPrompt(punchCtx: PunchContext, ctx: Config): string {
+export function buildPunchPrompt(punchCtx: PunchContext, ctx: Config, blueprint?: SongBlueprint): string {
   const setupLines = punchCtx.setup === "short" ? 1 : punchCtx.setup === "long" ? 3 : 2;
   return "Write " + punchCtx.count + " punchline setups. " +
     "Topic: " + (punchCtx.topic || ctx.prompt || "confidence") + ". " +
     "Angle: " + punchCtx.angle + ". Tone: " + punchCtx.tone + ". " +
     styleAnchorInline(ctx) +
+    lanePromptClause(ctx, blueprint) + " " +
     formatGenreInline(ctx) +
     "Gangster meter: " + ctx.sliders.gangsterMeter + ". " +
     "Setup length: " + setupLines + " bars (each line = one bar). Punchline = 1 bar. " +
     (punchCtx.keywords ? "Keywords: " + punchCtx.keywords + ". " : "") +
-    (ctx.explicit ? "Explicit language allowed, but replace any slur with [SLUR]. " : "Keep language clean. ") +
-    "Never quote or closely paraphrase any existing lyrics. " +
+    buildLanePunchGuidance(ctx.lane) + " " +
+    "Keep setup bars tight, ideally under 14 words, and make the punch the shortest, sharpest line in the pair. " +
+    (ctx.explicit ? "Profanity is allowed if it helps, but never use slurs or placeholder tags. " : "Keep language clean. ") +
+    "No rhyme-word lists. Every line must be a complete bar with a clear action, image, or statement. " +
+    laneSafetyLine(ctx) + " " +
     "Avoid AI-ish cliches (neon, chrome, city lights, midnight, haze, pulse). " +
     "Format exactly like:\nSetup:\n<bar 1>\n<bar 2> (if needed)\nPunch:\n<bar>\n(blank line between pairs). No bullets, no numbering.";
 }
@@ -829,11 +1217,18 @@ export function scoreSectionLinesWithContext(lines: string[], ctx: Config): numb
   if (duplicates > 0) {
     score -= duplicates * 1.5;
   }
+  const rapRatio = rapMapRhymeRatio(lines, ctx.rapMap);
+  if (rapRatio !== null) {
+    score += (rapRatio - 0.5) * 4;
+  }
   for (const line of lines) {
     if (!line || /^\[.*\]$/.test(line.trim())) continue;
     if (ctx.cornyFilter && isCorny(line)) score -= 1.8;
     if (isAIClicheLine(line)) score -= 1.8;
     if (isGenericLine(line)) score -= 1.2;
+    if (isPromptEchoLine(line, ctx.prompt)) score -= 2.4;
+    if (hasPlaceholderToken(line)) score -= 3.2;
+    if (isIncompleteBar(line)) score -= 3.6;
     if (ctx.originalityGuard && isLineTooSimilar(line, ctx.originalityThreshold)) score -= 2.5;
   }
   return score;
@@ -871,11 +1266,11 @@ export function chooseBestSectionLinesWithContext(
   return best;
 }
 
-export function generateSectionLocal(section: Section, ctx: Config, rng: () => number): string[] {
+export function generateSectionLocal(section: Section, ctx: Config, rng: () => number, blueprint?: SongBlueprint): string[] {
   if (/^verse/i.test(section.name)) {
-    return generateVerseLines(section.lines, ctx, rng);
+    return generateVerseLines(section.lines, ctx, rng, blueprint, section.name);
   }
-  return generateLines(section.lines, ctx, rng);
+  return generateLines(section.lines, ctx, rng, blueprint, section.name);
 }
 
 export function normalizeLine(text: string): string {
@@ -1005,8 +1400,14 @@ export function sanitizeGeneratedLine(line: string, ctx: Config): string {
   if (/^\[.*\]$/.test(trimmed)) return line;
   if (/^(setup:|punch:)/i.test(trimmed)) return line;
   let cleaned = scrubLine(trimmed, ctx);
+  cleaned = replacePlaceholderTokens(cleaned, ctx.lane === "battle" ? "clown" : "fool");
+  if (ctx.lane === "battle") {
+    cleaned = sanitizeBattleAggression(cleaned);
+  }
   if (ctx.cornyFilter && shouldRejectLine(cleaned, ctx)) {
     cleaned = scrubLine(humanizeTemplateLine(cleaned), ctx);
+    cleaned = replacePlaceholderTokens(cleaned, ctx.lane === "battle" ? "clown" : "fool");
+    if (ctx.lane === "battle") cleaned = sanitizeBattleAggression(cleaned);
   }
   return cleaned;
 }
@@ -1020,44 +1421,134 @@ export function sanitizeGeneratedText(text: string, ctx: Config): string {
   return lines.map((line) => sanitizeGeneratedLine(line, ctx)).join("\n").trim();
 }
 
-export function localGenerateHook(hookCtx: HookContext, ctx: Config): string {
-  const base = hookCtx.theme || ctx.prompt || "confidence";
+function sentenceCase(text: string): string {
+  if (!text) return text;
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+function compactHookCue(text: string, fallback: string, maxWords = 2): string {
+  const words = promptEchoTokens(text);
+  if (words.length) return words.slice(0, maxWords).join(" ");
+  const backup = promptEchoTokens(fallback);
+  if (backup.length) return backup.slice(0, maxWords).join(" ");
+  return normalizeLine(fallback).split(/\s+/).filter(Boolean).slice(0, maxWords).join(" ");
+}
+
+function uniqueCuePool(items: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  items.forEach((item) => {
+    const trimmed = item.trim();
+    const key = normalizeLine(trimmed);
+    if (!trimmed || !key || seen.has(key)) return;
+    seen.add(key);
+    out.push(trimmed);
+  });
+  return out;
+}
+
+export function localGenerateHook(hookCtx: HookContext, ctx: Config, blueprint?: SongBlueprint): string {
+  const base = hookCtx.theme || blueprint?.hookAnchor || ctx.prompt || "confidence";
+  const anchor = blueprint?.hookAnchor || base;
   const keywords = hookCtx.keywords
     ? hookCtx.keywords.split(",").map((w) => w.trim()).filter(Boolean)
     : [];
   const bars = hookCtx.bars;
-  const hookEnders = ["on the front steps", "by the corner store", "under the kitchen light", "at the bus stop", "by the back steps", "before the day shift"];
-  const callEnders = ["on the front steps", "by the corner store", "under the kitchen light"];
-  const responseEnders = ["by the back steps", "at the bus stop", "before the day shift"];
+  const seed = hashString([base, anchor, bars, ctx.lane, hookCtx.mood, hookCtx.callResponse ? "call" : "straight"].join("|"));
+  const rng = mulberry32(seed);
+  const anchorCue = compactHookCue(anchor, base, ctx.lane === "hit" ? 3 : 2);
+  const fallbackCue = compactHookCue(base, anchorCue || base, 2) || anchorCue || "pressure";
+  const cuePool = uniqueCuePool([anchorCue, fallbackCue, ...keywords, ...(blueprint?.phraseBank || [])]).slice(0, 6);
+  const scenes = ctx.lane === "hit"
+    ? ["when the whole room lifts", "when the drums come in", "when the chorus hits", "with the lights still high"]
+    : ctx.lane === "battle"
+      ? ["when the front row locks in", "when the whole crowd shifts", "when the room goes still", "under cold lights"]
+      : ["while the front steps breathe", "by the corner store", "under the kitchen light", "when the bus stop hums", "before the day shift"];
+  const evenTemplates = ctx.lane === "hit"
+    ? [
+        (cue: string, scene: string) => "I bring " + cue + " back " + scene,
+        (cue: string, scene: string) => "They say " + cue + " louder " + scene,
+        (cue: string, scene: string) => sentenceCase(cue) + " comes alive " + scene
+      ]
+    : ctx.lane === "battle"
+      ? [
+          (cue: string, scene: string) => "You hear " + cue + " direct " + scene,
+          (cue: string, scene: string) => "I hold " + cue + " steady " + scene,
+          (cue: string, scene: string) => sentenceCase(cue) + " lands clean " + scene
+        ]
+      : [
+          (cue: string, scene: string) => "I keep " + cue + " tucked " + scene,
+          (cue: string, scene: string) => sentenceCase(cue) + " rides with me " + scene,
+          (cue: string, scene: string) => "I carry " + cue + " quiet " + scene
+        ];
+  const oddTemplates = ctx.lane === "hit"
+    ? [
+        (cue: string, scene: string) => "I keep " + cue + " in the air " + scene,
+        (cue: string, scene: string) => "The line comes back " + scene + " and they sing " + cue,
+        (cue: string, scene: string) => "I let " + cue + " hang " + scene
+      ]
+    : ctx.lane === "battle"
+      ? [
+          (cue: string, scene: string) => "Say it again " + scene + " and the whole crowd shifts",
+          (cue: string, scene: string) => "I throw " + cue + " back " + scene,
+          (cue: string, scene: string) => "You talk through the noise, I land " + cue + " " + scene
+        ]
+      : [
+          (cue: string, scene: string) => "I let " + cue + " ride " + scene,
+          (cue: string, scene: string) => "I keep " + cue + " close " + scene,
+          (cue: string, scene: string) => sentenceCase(cue) + " stays with me " + scene
+        ];
   const lines: string[] = [];
   for (let i = 0; i < bars; i += 1) {
-    const kw = keywords.length ? keywords[i % keywords.length] : "";
-    const kwPrefix = kw ? kw + " " : "";
-    if (hookCtx.callResponse) {
-      const ender = (i % 2 === 0) ? callEnders[i % callEnders.length] : responseEnders[i % responseEnders.length];
-      lines.push(scrubLine(kwPrefix + base + " " + ender, ctx));
-    } else {
-      lines.push(scrubLine(kwPrefix + base + " " + hookEnders[i % hookEnders.length], ctx));
+    let line = "";
+    let attempts = 0;
+    do {
+      const scene = pick(scenes, rng);
+      const cue = cuePool.length ? cuePool[i % cuePool.length] : anchorCue || fallbackCue;
+      const templatePool = hookCtx.callResponse
+        ? (i % 2 === 0 ? evenTemplates : oddTemplates)
+        : (i === 0 || i === bars - 1 ? evenTemplates : oddTemplates);
+      line = pick(templatePool, rng)(cue, scene);
+      attempts += 1;
+    } while (shouldRejectLine(line, { ...ctx, prompt: base }) && attempts < 8);
+    lines.push(scrubLine(line, ctx));
+  }
+  if (lines.length >= 2 && anchorCue) {
+    lines[0] = scrubLine(evenTemplates[0](anchorCue, scenes[0]), ctx);
+    if (ctx.lane === "hit") {
+      lines[lines.length - 1] = scrubLine("I bring " + anchorCue + " back " + scenes[1 % scenes.length], ctx);
     }
   }
   return lines.join("\n");
 }
 
-export function localGeneratePunchlines(punchCtx: PunchContext, ctx: Config): string {
+export function localGeneratePunchlines(punchCtx: PunchContext, ctx: Config, blueprint?: SongBlueprint): string {
   const setupBars = punchCtx.setup === "short" ? 1 : punchCtx.setup === "long" ? 3 : 2;
   const keywords = punchCtx.keywords
     ? punchCtx.keywords.split(",").map((w) => w.trim()).filter(Boolean)
     : [];
   const topic = punchCtx.topic || ctx.prompt || "confidence under pressure";
 
-  const setupPools = [
-    ["I keep it calm when the room gets loud", "I move with focus when the pace gets wild", "I keep my footing when the crowd gets loud"],
-    ["I carry the weight but the frame stays light", "I shoulder the pressure and still stay bright", "I stand in the storm and stay airtight"],
-    ["I move through the fog with a clean intent", "I cut through the doubt with a sharp event", "I slide through the noise with a clear ascent"],
-    ["They talk in circles, I walk the line", "They chase the rumor, I track the sign", "They spin the story, I press the spine"],
-    ["I step in the ring with a measured grin", "I step in the room with a tempered win", "I step in the lane and I hold the rim"],
-    ["I keep my hands steady, the clock still ticks", "I keep my stance heavy, the drop still hits", "I keep the pace steady, the lock still clicks"]
-  ];
+  const setupPools = ctx.lane === "battle"
+    ? [
+        ["You talk in circles, I walk the line", "You sell the bluff, I check the sign", "You press the noise, I press the spine"],
+        ["You reach for smoke, I hand you facts", "You crowd the stage, I close the gaps", "You chase the echo, I keep the map"],
+        ["You swing too wide, I stand too still", "You flood the room, I trim the spill", "You sell the act, I test the skill"]
+      ]
+    : ctx.lane === "hit"
+      ? [
+          ["I lift the room when the chorus lands", "I keep it bright when the crowd expands", "I hit the cue and the whole thing stands"],
+          ["I hold the hook and the hands go high", "I set the timing and touch the sky", "I keep it clean and the room replies"],
+          ["I keep the phrase where the crowd can ride", "I shape the turn and the drums align", "I let it hit and the whole room shines"]
+        ]
+      : [
+          ["I keep it calm when the room gets loud", "I move with focus when the pace gets wild", "I keep my footing when the crowd gets loud"],
+          ["I carry the weight but the frame stays light", "I shoulder the pressure and still stay bright", "I stand in the storm and stay airtight"],
+          ["I move through the fog with a clean intent", "I cut through the doubt with a sharp event", "I slide through the noise with a clear ascent"],
+          ["They talk in circles, I walk the line", "They chase the rumor, I track the sign", "They spin the story, I press the spine"],
+          ["I step in the ring with a measured grin", "I step in the room with a tempered win", "I step in the lane and I hold the rim"],
+          ["I keep my hands steady, the clock still ticks", "I keep my stance heavy, the drop still hits", "I keep the pace steady, the lock still clicks"]
+        ];
   const midBars = [
     "Topic in my head, " + topic.toLowerCase() + " in my breath",
     "I frame the moment, then I sharpen the edge",
@@ -1065,14 +1556,30 @@ export function localGeneratePunchlines(punchCtx: PunchContext, ctx: Config): st
     "I set the angle, then I set the bet",
     "I let it simmer, then I let it snap"
   ];
-  const punchPools = [
-    "I cut through the noise like a precision strike",
-    "My aim so clean it leaves no trace behind",
-    "The pressure don't bend me, it polishes the edge",
-    "I leave a clean mark where the doubt used to live",
-    "They swing on the air while I land on the point",
-    "I carve the lane, then I glide through the gap"
-  ];
+  const punchPools = ctx.lane === "battle"
+    ? [
+        "You talk for the room, but the room chose me instead",
+        "Your angle folds flat when I answer it direct",
+        "You swing for the noise, I land right on the point",
+        "You came for smoke, I left you boxed in by facts",
+        "You wanted a clash, I made it a lesson in timing",
+        "Your whole claim thins out when the crowd hears the rebuttal"
+      ]
+    : ctx.lane === "hit"
+      ? [
+          "The hook comes back and the whole room says it louder",
+          "I leave one line hanging in the room like a signal flare",
+          "The phrase lands clean and the whole floor catches time",
+          "I make the last word stick till the next beat drops"
+        ]
+      : [
+          "I cut through the noise like a precision strike",
+          "My aim so clean it leaves no trace behind",
+          "The pressure don't bend me, it polishes the edge",
+          "I leave a clean mark where the doubt used to live",
+          "They swing on the air while I land on the point",
+          "I carve the lane, then I glide through the gap"
+        ];
 
   const output: string[] = [];
   for (let i = 0; i < punchCtx.count; i += 1) {
@@ -1084,7 +1591,9 @@ export function localGeneratePunchlines(punchCtx: PunchContext, ctx: Config): st
         const kw = keywords[i % keywords.length];
         output.push(scrubLine("I lace it with " + kw + " and keep the tempo tight", ctx));
       } else {
-        output.push(scrubLine(midBars[bar % midBars.length], ctx));
+        const cue = phraseCue(blueprint, i + bar);
+        const mid = cue ? midBars[bar % midBars.length] + ", " + cue : midBars[bar % midBars.length];
+        output.push(scrubLine(mid, ctx));
       }
     }
     output.push("Punch:");
@@ -1153,6 +1662,15 @@ export function buildSyllableGroupInfo(lines: string[], ctx: Config) {
     if (!line.trim()) return;
     editable.push(idx);
   });
+  const rapTokens = parseRapMap(ctx.rapMap);
+  if (rapTokens.length) {
+    editable.forEach((idx, order) => {
+      const token = rapTokens[order % rapTokens.length];
+      const count = estimateLineSyllables(lines[idx] || "");
+      info[idx] = { count, target: token.syllables };
+    });
+    return info;
+  }
   for (let i = 0; i < editable.length; i += 4) {
     const group = editable.slice(i, i + 4);
     if (!group.length) continue;
@@ -1174,6 +1692,7 @@ export function getLineDiagnostics(line: string, idx: number, ctx: Config, stats
   if (ctx.cornyFilter && isCorny(line)) diagnostics.push({ type: "bad", label: "Corny phrase" });
   if (isAIClicheLine(line)) diagnostics.push({ type: "bad", label: "AI cliche" });
   if (isGenericLine(line)) diagnostics.push({ type: "bad", label: "Generic phrasing" });
+  if (isRhymeStackLine(line)) diagnostics.push({ type: "warn", label: "Rhyme list (no link)" });
   if (ctx.originalityGuard && isLineTooSimilar(line, ctx.originalityThreshold)) {
     diagnostics.push({ type: "bad", label: "Too similar to reference" });
   }
