@@ -1,6 +1,9 @@
 import { exec } from "child_process";
+import fs from "fs";
 import http from "http";
 import { AddressInfo } from "net";
+import os from "os";
+import path from "path";
 import { DEFAULT_CONFIG, DEFAULT_HOOK, DEFAULT_PUNCH } from "./defaults";
 import {
   buildStructure,
@@ -29,13 +32,21 @@ import {
   sanitizeGeneratedLinesArray,
   sanitizeGeneratedText
 } from "./engine";
+import { groqChatWithUsage } from "./groq";
 import { generateHookGroq, generatePunchGroq, generateSongGroq, polishLineGroq } from "./groq-generators";
 import { GroqModelInfo, groqListModels } from "./groq-models";
+import { groqTranscribeAudio } from "./groq-whisper";
 import { applyLanePreset, buildSongBlueprint, detectLaneCue, normalizeLane, SongBlueprint } from "./lanes";
 import { ProjectState, createProject, listProjects, loadProject, saveProject } from "./project-store";
 import { splitRhymeParts } from "./rhyme";
 import { computeLaneScore, LaneScore } from "./score";
-import { mergeUsage, TokenUsage } from "./token-meter";
+import {
+  estimateCost,
+  getTokenBudget,
+  inferContextLimit,
+  mergeUsage,
+  TokenUsage
+} from "./token-meter";
 import { Config, HookContext, Lane, PunchContext, Structure } from "./types";
 
 type WorkspaceTarget = "song" | "hook" | "punch";
@@ -67,6 +78,7 @@ type WorkspaceForm = {
   sliders: Config["sliders"];
   hook: HookContext;
   punch: PunchContext;
+  keepLines: number[];
 };
 
 type WorkspaceSession = {
@@ -78,9 +90,17 @@ type WorkspaceSession = {
   hook: HookContext;
   punch: PunchContext;
   blueprint: SongBlueprint;
+  keepLines: Set<number>;
 };
 
 type LineDiagnostic = { type: "bad" | "warn" | "ok"; label: string };
+
+type AssistantCommand = "generate" | "polish" | "fix" | "ideal" | "save" | "load";
+
+type AssistantMessage = {
+  role: "user" | "assistant";
+  content: string;
+};
 
 type LineView = {
   index: number;
@@ -94,6 +114,12 @@ type LineView = {
 
 type DiagnosticsReport = {
   summary: { bad: number; warn: number; ok: number; total: number };
+  buckets: Array<{
+    label: string;
+    type: "bad" | "warn";
+    count: number;
+    lines: number[];
+  }>;
   lines: Array<{
     index: number;
     text: string;
@@ -118,6 +144,15 @@ type WorkspaceResult = {
   mode: "ai" | "local" | "local-fallback" | "loaded" | "fixed" | "polished" | "ideal-pass";
   model: string;
   usage: TokenUsage;
+  usageMeta?: {
+    budget: number;
+    contextLimit: number;
+    lastCostUsd: number;
+    pricingKnown: boolean;
+    session: TokenUsage;
+    project: TokenUsage;
+  };
+  keepLines?: number[];
   warning?: string;
   lineViews: LineView[];
 };
@@ -148,6 +183,15 @@ const SCENE_BANK = [
   "with cracked glass on the sink",
   "through the back hallway"
 ];
+const ASSISTANT_COMMANDS: Array<{ id: AssistantCommand; label: string; description: string }> = [
+  { id: "generate", label: "generate", description: "Generate a fresh draft from the current form." },
+  { id: "polish", label: "polish", description: "Polish the current text while preserving structure." },
+  { id: "fix", label: "fix", description: "Run the diagnostics-safe fixer on the current text." },
+  { id: "ideal", label: "ideal", description: "Choose the closest-to-100 candidate." },
+  { id: "save", label: "save", description: "Save the current project using the active project name." },
+  { id: "load", label: "load", description: "Load the current project using the active project name." }
+];
+const EMPTY_USAGE = (): TokenUsage => ({ promptTokens: 0, completionTokens: 0, totalTokens: 0, costUsd: 0 });
 
 function cloneJson<T>(value: T): T {
   return JSON.parse(JSON.stringify(value));
@@ -168,6 +212,26 @@ function toNumber(value: unknown, fallback: number) {
 
 function asBool(value: unknown, fallback: boolean) {
   return typeof value === "boolean" ? value : fallback;
+}
+
+function cloneUsage(usage?: TokenUsage): TokenUsage {
+  return {
+    promptTokens: Number(usage?.promptTokens || 0),
+    completionTokens: Number(usage?.completionTokens || 0),
+    totalTokens: Number(usage?.totalTokens || 0),
+    costUsd: Number(usage?.costUsd || 0)
+  };
+}
+
+function normalizeKeepLines(value: unknown) {
+  if (!Array.isArray(value)) return [];
+  return Array.from(
+    new Set(
+      value
+        .map((item) => Number(item))
+        .filter((item) => Number.isInteger(item) && item >= 0)
+    )
+  ).sort((a, b) => a - b);
 }
 
 function escapeHtml(value: string) {
@@ -256,7 +320,8 @@ function buildDefaultForm(defaultModel: string): WorkspaceForm {
     styleSample: DEFAULT_CONFIG.styleSample,
     sliders: cloneJson(DEFAULT_CONFIG.sliders),
     hook: cloneJson(DEFAULT_HOOK),
-    punch: cloneJson(DEFAULT_PUNCH)
+    punch: cloneJson(DEFAULT_PUNCH),
+    keepLines: []
   };
 }
 
@@ -331,7 +396,8 @@ function parseForm(body: any, defaultModel: string): WorkspaceForm {
     styleSample: cfg.styleSample,
     sliders: cloneJson(cfg.sliders),
     hook,
-    punch
+    punch,
+    keepLines: normalizeKeepLines(body?.keepLines)
   };
 }
 
@@ -367,7 +433,8 @@ function formToSession(form: WorkspaceForm): WorkspaceSession {
     config: cfg,
     hook,
     punch,
-    blueprint: buildSongBlueprint(cfg, sections)
+    blueprint: buildSongBlueprint(cfg, sections),
+    keepLines: new Set(normalizeKeepLines(form.keepLines))
   };
 }
 
@@ -555,11 +622,20 @@ function filterDiagnostics(
 
 function formatDiagnosticsText(report: DiagnosticsReport) {
   if (!report.lines.length) return "No diagnostics issues found.";
+  const buckets = report.buckets.length
+    ? report.buckets.map((bucket) => {
+        const lineText = bucket.lines.map((line) => line + 1).join(", ");
+        return `${bucket.type.toUpperCase()} x${bucket.count} - ${bucket.label} (lines ${lineText})`;
+      })
+    : [];
   const rows = report.lines.map((line) => "Line " + (line.index + 1) + ": " + line.labels.join(", ") + "\n" + line.text);
   return [
     "Bad: " + report.summary.bad,
     "Warn: " + report.summary.warn,
     "Total flagged lines: " + report.lines.length,
+    "",
+    "Issue buckets:",
+    ...(buckets.length ? buckets : ["None"]),
     "",
     ...rows
   ].join("\n");
@@ -677,7 +753,28 @@ function renderLineHtml(line: string, rhymeMap: ReturnType<typeof buildRhymeMap>
   }).join("");
 }
 
-function renderAnnotatedHtml(lines: string[], views: LineView[]) {
+function lineIssueWeight(issues: LineDiagnostic[]) {
+  return issues.reduce((total, issue) => total + (issue.type === "bad" ? 10 : issue.type === "warn" ? 1 : 0), 0);
+}
+
+function buildUsageMeta(model: string, usage: TokenUsage, sessionUsage?: TokenUsage, projectUsage?: TokenUsage) {
+  const priced = cloneUsage(usage);
+  const estimate = estimateCost(priced, model);
+  if (!priced.costUsd && estimate.costUsd) priced.costUsd = estimate.costUsd;
+  return {
+    usage: priced,
+    usageMeta: {
+      budget: getTokenBudget(),
+      contextLimit: inferContextLimit(model),
+      lastCostUsd: priced.costUsd || 0,
+      pricingKnown: !!estimate.pricing,
+      session: cloneUsage(sessionUsage),
+      project: cloneUsage(projectUsage)
+    }
+  };
+}
+
+function renderAnnotatedHtml(lines: string[], views: LineView[], keepLines: Set<number>) {
   const rhymeMap = buildRhymeMap(lines);
   return views.map((view) => {
     if (view.role === "gap") return `<div class="line-gap"></div>`;
@@ -685,17 +782,29 @@ function renderAnnotatedHtml(lines: string[], views: LineView[]) {
     const pills = view.flags.length
       ? `<div class="line-flags">${view.flags.map((flag) => `<span class="line-flag">${escapeHtml(flag)}</span>`).join("")}</div>`
       : "";
+    const keepPill = keepLines.has(view.index) ? `<span class="line-flag keep-flag">Keep</span>` : "";
     const note = view.note ? `<div class="line-note">${escapeHtml(view.note)}</div>` : `<div class="line-note empty"></div>`;
     const roleClass = "role-" + view.role;
     const toneClass = "tone-" + view.tone;
-    return `<div class="line-row ${roleClass} ${toneClass}"><div class="line-main">${pills}<div class="line-text">${text}</div></div>${note}</div>`;
+    const selectable = view.role === "bar" ? "is-selectable" : "";
+    const kept = keepLines.has(view.index) ? "is-keep" : "";
+    const controls = view.role === "bar"
+      ? `<div class="line-inline-actions"><button type="button" data-line-action="select" data-line-index="${view.index}">Select</button></div>`
+      : "";
+    return `<div class="line-row ${roleClass} ${toneClass} ${selectable} ${kept}" data-line-index="${view.index}" data-line-role="${view.role}"><div class="line-main"><div class="line-flags">${keepPill}${pills}</div><div class="line-text">${text}</div>${controls}</div>${note}</div>`;
   }).join("");
 }
 
 function buildWorkspaceResultFromText(
   text: string,
   session: WorkspaceSession,
-  meta: { mode: WorkspaceResult["mode"]; usage: TokenUsage; warning?: string }
+  meta: {
+    mode: WorkspaceResult["mode"];
+    usage: TokenUsage;
+    warning?: string;
+    sessionUsage?: TokenUsage;
+    projectUsage?: TokenUsage;
+  }
 ): WorkspaceResult {
   const lines = String(text || "").split(/\r?\n/);
   const duplicates = buildDuplicates(lines);
@@ -705,6 +814,7 @@ function buildWorkspaceResultFromText(
   let warn = 0;
   let ok = 0;
   const flagged: DiagnosticsReport["lines"] = [];
+  const bucketMap = new Map<string, { label: string; type: "bad" | "warn"; count: number; lines: Set<number> }>();
   lines.forEach((line, idx) => {
     const context = sectionContext(lines, idx);
     const role: LineView["role"] = !line.trim()
@@ -726,6 +836,19 @@ function buildWorkspaceResultFromText(
     warn += warnCount;
     ok += okCount;
     if (badCount || warnCount) {
+      issues.filter((item) => item.type === "bad" || item.type === "warn").forEach((item) => {
+        const issueType: "bad" | "warn" = item.type === "bad" ? "bad" : "warn";
+        const currentBucket = bucketMap.get(item.label) || {
+          label: item.label,
+          type: issueType,
+          count: 0,
+          lines: new Set<number>()
+        };
+        currentBucket.type = currentBucket.type === "bad" || issueType === "bad" ? "bad" : "warn";
+        currentBucket.count += 1;
+        currentBucket.lines.add(idx);
+        bucketMap.set(item.label, currentBucket);
+      });
       flagged.push({
         index: idx,
         text: line,
@@ -745,8 +868,20 @@ function buildWorkspaceResultFromText(
       flags: issues.filter((item) => item.type !== "ok").map((item) => item.label)
     });
   });
+  const buckets = Array.from(bucketMap.values())
+    .map((bucket) => ({
+      label: bucket.label,
+      type: bucket.type,
+      count: bucket.count,
+      lines: Array.from(bucket.lines).sort((a, b) => a - b)
+    }))
+    .sort((a, b) => {
+      const severity = (value: "bad" | "warn") => (value === "bad" ? 1 : 0);
+      return severity(b.type) - severity(a.type) || b.count - a.count || a.label.localeCompare(b.label);
+    });
   const diagnostics: DiagnosticsReport = {
     summary: { bad, warn, ok, total: bad + warn + ok },
+    buckets,
     lines: flagged,
     text: ""
   };
@@ -757,9 +892,10 @@ function buildWorkspaceResultFromText(
     session.blueprint,
     session.target === "song" ? "Song" : session.target === "hook" ? "Hook" : "Punch"
   );
+  const usageBundle = buildUsageMeta(session.model, meta.usage, meta.sessionUsage, meta.projectUsage);
   return {
     text,
-    renderedTextHtml: renderAnnotatedHtml(lines, lineViews),
+    renderedTextHtml: renderAnnotatedHtml(lines, lineViews, session.keepLines),
     score,
     scoreText: formatScoreText(score),
     blueprint: session.blueprint,
@@ -770,7 +906,9 @@ function buildWorkspaceResultFromText(
     lane: session.config.lane,
     mode: meta.mode,
     model: session.model,
-    usage: meta.usage,
+    usage: usageBundle.usage,
+    usageMeta: usageBundle.usageMeta,
+    keepLines: Array.from(session.keepLines).sort((a, b) => a - b),
     warning: meta.warning,
     lineViews
   };
@@ -780,12 +918,30 @@ function countIssues(result: WorkspaceResult) {
   return result.diagnostics.summary.bad * 10 + result.diagnostics.summary.warn;
 }
 
+function getLineView(result: WorkspaceResult, index: number) {
+  return result.lineViews.find((line) => line.index === index);
+}
+
 function isBetterResult(next: WorkspaceResult, current: WorkspaceResult) {
   const nextIssues = countIssues(next);
   const currentIssues = countIssues(current);
   if (nextIssues !== currentIssues) return nextIssues < currentIssues;
   if (next.score.score !== current.score.score) return next.score.score > current.score.score;
   return next.text.length >= current.text.length;
+}
+
+function lineRepairAccepted(next: WorkspaceResult, current: WorkspaceResult, index: number) {
+  const currentLine = getLineView(current, index);
+  const nextLine = getLineView(next, index);
+  const currentWeight = lineIssueWeight(currentLine?.issues || []);
+  const nextWeight = lineIssueWeight(nextLine?.issues || []);
+  if (nextWeight > currentWeight) return false;
+  const nextIssues = countIssues(next);
+  const currentIssues = countIssues(current);
+  if (nextIssues > currentIssues) return false;
+  if (nextIssues < currentIssues || nextWeight < currentWeight) return true;
+  if (next.score.score !== current.score.score) return next.score.score >= current.score.score;
+  return true;
 }
 
 function uniqueOtherLines(lines: string[], index: number) {
@@ -823,7 +979,8 @@ function projectToForm(project: ProjectState, defaultModel: string, target: Work
     styleSample: project.config.styleSample,
     sliders: cloneJson(project.config.sliders),
     hook: cloneJson(project.hook),
-    punch: cloneJson(project.punch)
+    punch: cloneJson(project.punch),
+    keepLines: normalizeKeepLines(project.keepLines)
   };
 }
 
@@ -834,10 +991,27 @@ function persistProject(name: string, form: WorkspaceForm, text: string) {
   project.hook = cloneJson(session.hook);
   project.punch = cloneJson(session.punch);
   project.lastOutput = text;
+  project.keepLines = normalizeKeepLines(form.keepLines);
   if (form.target === "song") project.songLines = text.split(/\r?\n/);
   if (form.target === "hook") project.lastHook = text;
   if (form.target === "punch") project.lastPunch = text;
   return saveProject(project, name);
+}
+
+function projectUsageForName(projectName: string) {
+  const name = compactWhitespace(projectName);
+  if (!name) return EMPTY_USAGE();
+  const project = loadProject(name);
+  return cloneUsage(project?.usage);
+}
+
+function mergeUsageIntoProject(projectName: string, usage: TokenUsage) {
+  const name = compactWhitespace(projectName);
+  if (!name || !usage.totalTokens) return cloneUsage(projectUsageForName(name));
+  const project = loadProject(name) || createProject(name);
+  mergeUsage(project.usage, cloneUsage(usage));
+  saveProject(project, name);
+  return cloneUsage(project.usage);
 }
 
 function buildLocalRepairLine(lines: string[], index: number, session: WorkspaceSession) {
@@ -927,45 +1101,95 @@ function lineCandidateScore(line: string, session: WorkspaceSession, otherLines:
   return score;
 }
 
-async function repairLine(lines: string[], index: number, session: WorkspaceSession, model: string) {
+async function repairLineCandidates(lines: string[], index: number, session: WorkspaceSession, model: string) {
   const original = lines[index];
   const otherLines = uniqueOtherLines(lines, index);
+  const usage = EMPTY_USAGE();
   const candidates: string[] = [original];
   if (session.aiFirst) {
     try {
-      const ai = await polishLineGroq(original, session.config, session.target === "hook" ? 2 : 3, model);
+      const ai = await polishLineGroq(
+        original,
+        session.config,
+        session.target === "hook" ? 2 : 3,
+        model,
+        (batch) => mergeUsage(usage, batch)
+      );
       if (ai && ai.trim()) candidates.push(sanitizeGeneratedLine(ai, session.config));
     } catch {
       // keep local fallback
     }
   }
   candidates.push(buildLocalRepairLine(lines, index, session));
-  return candidates
-    .filter((line, idx, arr) => arr.findIndex((item) => normalizeLine(item) === normalizeLine(line)) === idx)
-    .sort((a, b) => lineCandidateScore(b, session, otherLines) - lineCandidateScore(a, session, otherLines))[0] || original;
+  return {
+    usage,
+    candidates: candidates
+      .filter((line, idx, arr) => arr.findIndex((item) => normalizeLine(item) === normalizeLine(line)) === idx)
+      .sort((a, b) => lineCandidateScore(b, session, otherLines) - lineCandidateScore(a, session, otherLines))
+  };
 }
 
 async function applyDiagnosticPass(session: WorkspaceSession, current: string, model: string) {
-  const lines = current.split(/\r?\n/);
-  const pre = buildWorkspaceResultFromText(current, session, { mode: "fixed", usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 } });
+  let working = buildWorkspaceResultFromText(current, session, { mode: "fixed", usage: EMPTY_USAGE() });
+  const usage = EMPTY_USAGE();
+  const accepted: number[] = [];
+  const rejected: number[] = [];
+  const skipped: number[] = [];
+  const pre = working;
   const targets = pre.diagnostics.lines.map((item) => item.index);
   for (const index of targets) {
+    const lines = working.text.split(/\r?\n/);
     if (!lines[index] || /^(title:|setup:|punch:|\[)/i.test(lines[index].trim())) continue;
-    lines[index] = await repairLine(lines, index, session, model);
+    if (session.keepLines.has(index)) {
+      skipped.push(index);
+      continue;
+    }
+    const candidateSet = await repairLineCandidates(lines, index, session, model);
+    mergeUsage(usage, candidateSet.usage);
+    let nextAccepted = false;
+    for (const candidate of candidateSet.candidates) {
+      if (candidate === lines[index]) continue;
+      const nextLines = [...lines];
+      nextLines[index] = candidate;
+      const stitched = session.target === "song"
+        ? postProcessSong(nextLines.join("\n"))
+        : sanitizeGeneratedText(nextLines.join("\n"), session.config);
+      const next = buildWorkspaceResultFromText(stitched, session, { mode: "fixed", usage: EMPTY_USAGE() });
+      if (!lineRepairAccepted(next, working, index)) continue;
+      working = next;
+      accepted.push(index);
+      nextAccepted = true;
+      break;
+    }
+    if (!nextAccepted) rejected.push(index);
   }
-  const stitched = lines.join("\n");
-  return session.target === "song" ? postProcessSong(stitched) : sanitizeGeneratedText(stitched, session.config);
+  return { text: working.text, usage, accepted, rejected, skipped };
 }
 
 async function polishText(session: WorkspaceSession, text: string, model: string) {
-  const lines = text.split(/\r?\n/);
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i];
+  let working = buildWorkspaceResultFromText(text, session, { mode: "polished", usage: EMPTY_USAGE() });
+  const usage = EMPTY_USAGE();
+  for (let i = 0; i < working.lineViews.length; i += 1) {
+    const lines = working.text.split(/\r?\n/);
+    const line = lines[i] || "";
     if (!line.trim() || /^(title:|setup:|punch:|\[)/i.test(line.trim())) continue;
-    lines[i] = await repairLine(lines, i, session, model);
+    if (session.keepLines.has(i)) continue;
+    const candidateSet = await repairLineCandidates(lines, i, session, model);
+    mergeUsage(usage, candidateSet.usage);
+    for (const candidate of candidateSet.candidates) {
+      if (candidate === line) continue;
+      const nextLines = [...lines];
+      nextLines[i] = candidate;
+      const stitched = session.target === "song"
+        ? postProcessSong(nextLines.join("\n"))
+        : sanitizeGeneratedText(nextLines.join("\n"), session.config);
+      const next = buildWorkspaceResultFromText(stitched, session, { mode: "polished", usage: EMPTY_USAGE() });
+      if (!lineRepairAccepted(next, working, i)) continue;
+      working = next;
+      break;
+    }
   }
-  const stitched = lines.join("\n");
-  return session.target === "song" ? postProcessSong(stitched) : sanitizeGeneratedText(stitched, session.config);
+  return { text: working.text, usage };
 }
 
 async function regenerateCandidate(session: WorkspaceSession, model: string) {
@@ -982,22 +1206,26 @@ async function runFixDiagnostics(
   const effectiveSession = options.allowAi === false ? { ...session, aiFirst: false } : session;
   const maxPasses = typeof options.maxPasses === "number" ? options.maxPasses : 4;
   const allowRegenerate = options.allowRegenerate !== false;
+  const usage = EMPTY_USAGE();
   let best = buildWorkspaceResultFromText(text, effectiveSession, {
     mode: "fixed",
-    usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }
+    usage: EMPTY_USAGE()
   });
   let current = best.text;
   let lastNormalized = normalizeLine(current);
   const warnings: string[] = [];
+  let rejectedLines = 0;
   for (let pass = 0; pass < maxPasses; pass += 1) {
     if (!best.diagnostics.summary.bad && !best.diagnostics.summary.warn) break;
     const repaired = await applyDiagnosticPass(effectiveSession, current, model);
-    const normalized = normalizeLine(repaired);
+    mergeUsage(usage, repaired.usage);
+    rejectedLines += repaired.rejected.length;
+    const normalized = normalizeLine(repaired.text);
     if (!normalized || normalized === lastNormalized) break;
     lastNormalized = normalized;
-    const next = buildWorkspaceResultFromText(repaired, effectiveSession, {
+    const next = buildWorkspaceResultFromText(repaired.text, effectiveSession, {
       mode: "fixed",
-      usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }
+      usage
     });
     if (isBetterResult(next, best)) {
       best = next;
@@ -1006,11 +1234,22 @@ async function runFixDiagnostics(
     if (!best.diagnostics.summary.bad && !best.diagnostics.summary.warn) break;
     if (allowRegenerate && pass === 1) {
       const regenerated = await regenerateCandidate(effectiveSession, model);
+      mergeUsage(usage, regenerated.usage);
       if (isBetterResult(regenerated, best)) {
-        best = { ...regenerated, mode: "fixed" };
+        best = { ...regenerated, mode: "fixed", usage: cloneUsage(usage) };
         current = best.text;
       }
     }
+  }
+  if (rejectedLines) {
+    warnings.push("Kept " + rejectedLines + " line change(s) out because they would have worsened diagnostics.");
+  }
+  if (best.diagnostics.summary.bad) {
+    const hardLabels = best.diagnostics.buckets
+      .filter((bucket) => bucket.type === "bad")
+      .slice(0, 4)
+      .map((bucket) => bucket.label);
+    warnings.push("Hard issues remain: " + (hardLabels.join(", ") || "unresolved bad diagnostics") + ".");
   }
   if (best.diagnostics.summary.bad || best.diagnostics.summary.warn) {
     warnings.push(
@@ -1019,27 +1258,34 @@ async function runFixDiagnostics(
       " issue(s) still remain after the safe pass limit."
     );
   }
-  return { ...best, warning: warnings.join(" ").trim() || best.warning };
+  return buildWorkspaceResultFromText(best.text, effectiveSession, {
+    mode: "fixed",
+    usage,
+    warning: warnings.join(" ").trim() || best.warning
+  });
 }
 
 async function runIdealPass(session: WorkspaceSession, text: string, model: string) {
   const base = buildWorkspaceResultFromText(text, session, {
     mode: "ideal-pass",
-    usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }
+    usage: EMPTY_USAGE()
   });
   const fastFixed = await runFixDiagnostics(session, text, model, { allowAi: false, maxPasses: 2, allowRegenerate: false });
   const regenerated = await regenerateCandidate(session, model);
+  const usage = EMPTY_USAGE();
+  mergeUsage(usage, fastFixed.usage);
+  mergeUsage(usage, regenerated.usage);
   const best = [base, fastFixed, regenerated].sort((a, b) => {
     const aIssues = countIssues(a);
     const bIssues = countIssues(b);
     if (aIssues !== bIssues) return aIssues - bIssues;
     return b.score.score - a.score.score;
   })[0];
-  return {
-    ...best,
-    mode: "ideal-pass" as const,
+  return buildWorkspaceResultFromText(best.text, session, {
+    mode: "ideal-pass",
+    usage,
     warning: best.warning || "Fast pass chosen by fewest diagnostics issues, then highest lane score."
-  };
+  });
 }
 
 async function loadModelCatalog(defaultModel: string) {
@@ -1051,6 +1297,107 @@ async function loadModelCatalog(defaultModel: string) {
   } catch {
     const deduped = Array.from(new Set([defaultModel, ...STATIC_MODELS]));
     return deduped.map((id) => ({ id }));
+  }
+}
+
+function normalizeAssistantCommand(value: unknown): AssistantCommand | null {
+  return value === "generate" || value === "polish" || value === "fix" || value === "ideal" || value === "save" || value === "load"
+    ? value
+    : null;
+}
+
+function parseAssistantEnvelope(raw: string) {
+  const match = String(raw || "").match(/\{[\s\S]*\}/);
+  if (match) {
+    try {
+      const parsed = JSON.parse(match[0]);
+      return {
+        reply: compactWhitespace(parsed?.reply || ""),
+        command: normalizeAssistantCommand(parsed?.command)
+      };
+    } catch {
+      // fall through
+    }
+  }
+  return { reply: compactWhitespace(raw), command: null };
+}
+
+function assistantContextSummary(session: WorkspaceSession, text: string) {
+  const result = buildWorkspaceResultFromText(text, session, { mode: "loaded", usage: EMPTY_USAGE() });
+  return [
+    "Target: " + session.target,
+    "Lane: " + session.config.lane,
+    "Project: " + (session.projectName || "untitled"),
+    "Score: " + result.score.score,
+    "Diagnostics bad/warn: " + result.diagnostics.summary.bad + "/" + result.diagnostics.summary.warn,
+    "Keep lines: " + (Array.from(session.keepLines).map((index) => index + 1).join(", ") || "none"),
+    "Issue buckets: " + (result.diagnostics.buckets.map((bucket) => bucket.label + " x" + bucket.count).join("; ") || "none"),
+    "Commands: " + ASSISTANT_COMMANDS.map((item) => item.id + "=" + item.description).join(" | "),
+    "Current draft:",
+    text || "[empty]"
+  ].join("\n");
+}
+
+async function runAssistantChat(
+  session: WorkspaceSession,
+  text: string,
+  history: AssistantMessage[],
+  model: string
+) {
+  const messages = [
+    {
+      role: "system" as const,
+      content: [
+        "You are the Barz UI corner assistant.",
+        "Return strict JSON with keys reply and command.",
+        "reply must be short, direct, and helpful.",
+        "command must be one of generate, polish, fix, ideal, save, load, or null.",
+        "Only set command when the user clearly asks for that action.",
+        "Never use markdown fences."
+      ].join(" ")
+    },
+    {
+      role: "user" as const,
+      content: assistantContextSummary(session, text)
+    },
+    ...history.slice(-8).map((item) => ({
+      role: item.role,
+      content: item.content
+    }))
+  ];
+  const result = await groqChatWithUsage(messages, model || session.model, {
+    temperature: 0.3,
+    maxCompletionTokens: 220
+  });
+  const envelope = parseAssistantEnvelope(result.text);
+  return {
+    reply: envelope.reply || "I can help tighten the draft or run one of the workspace commands.",
+    command: envelope.command,
+    usage: result.usage
+  };
+}
+
+function extensionForMime(mimeType: string) {
+  if (/mpeg/i.test(mimeType)) return ".mp3";
+  if (/wav/i.test(mimeType)) return ".wav";
+  if (/mp4|m4a/i.test(mimeType)) return ".m4a";
+  if (/ogg/i.test(mimeType)) return ".ogg";
+  if (/webm/i.test(mimeType)) return ".webm";
+  return ".bin";
+}
+
+async function transcribeAssistantAudio(base64Audio: string, mimeType: string) {
+  const clean = String(base64Audio || "").replace(/^data:[^;]+;base64,/, "");
+  if (!clean) throw new Error("Audio payload is empty");
+  const tempFile = path.join(
+    os.tmpdir(),
+    "barz-ui-" + Date.now() + "-" + Math.random().toString(16).slice(2) + extensionForMime(mimeType || "")
+  );
+  fs.writeFileSync(tempFile, Buffer.from(clean, "base64"));
+  try {
+    return await groqTranscribeAudio(tempFile);
+  } finally {
+    if (fs.existsSync(tempFile)) fs.unlinkSync(tempFile);
   }
 }
 
@@ -1077,21 +1424,30 @@ function buildAppDocument(initial: WorkspaceForm) {
 
 function buildAppStyles() {
   return `
-:root{--bg:#070b10;--panel:#101722;--line:#223246;--text:#f2f6fb;--muted:#99a9bc;--accent:#52e3c2;--danger:#ff6b7a;--mono:"Cascadia Code","Consolas",monospace;--display:"Bahnschrift SemiCondensed","Segoe UI",sans-serif}
-*{box-sizing:border-box}html,body{margin:0;height:100%;background:radial-gradient(circle at top,#122033 0,#070b10 52%);color:var(--text);font-family:var(--display)}body{overflow:hidden}
-#app{height:100%}.shell{display:grid;grid-template-columns:420px minmax(0,1fr);height:100%}.sidebar{border-right:1px solid var(--line);background:rgba(12,18,27,.94);padding:18px;overflow:auto}.main{display:grid;grid-template-rows:auto auto minmax(0,1fr);padding:18px;gap:14px;overflow:hidden}
-.brand h1{margin:0;font-size:34px;letter-spacing:.06em;text-transform:uppercase}.brand p{margin:8px 0 0;color:var(--muted);line-height:1.4}.status{padding:10px 12px;border:1px solid var(--line);background:rgba(255,255,255,.03);min-height:42px;color:var(--muted)}.status.warn{color:#ffd7bf;border-color:rgba(255,123,84,.45)}
-.grid{display:grid;gap:12px}.grid.two{grid-template-columns:1fr 1fr}.field{display:grid;gap:6px}.field label{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:#b6c6d8}input,select,textarea,button{font:inherit}input[type=text],select,textarea{width:100%;background:rgba(255,255,255,.03);color:var(--text);border:1px solid var(--line);padding:11px 12px;border-radius:10px}textarea{min-height:78px;resize:vertical}input[type=range]{width:100%}input[type=checkbox]{accent-color:var(--accent)}.toggle{display:flex;gap:8px;align-items:center;color:var(--muted);font-size:14px}
+:root{--bg:#070b10;--panel:#101722;--panel-2:#0d1420;--line:#223246;--text:#f2f6fb;--muted:#99a9bc;--accent:#52e3c2;--accent-2:#7ad7ff;--danger:#ff6b7a;--warning:#ffb25b;--shadow:0 22px 60px rgba(0,0,0,.34);--mono:"Cascadia Code","Consolas",monospace;--display:"Bahnschrift SemiCondensed","Segoe UI",sans-serif}
+*{box-sizing:border-box}html,body{margin:0;height:100%;background:
+radial-gradient(circle at top left,rgba(82,227,194,.12),transparent 28%),
+radial-gradient(circle at top right,rgba(122,215,255,.12),transparent 24%),
+linear-gradient(180deg,#0a1119 0,#070b10 60%,#05080c 100%);color:var(--text);font-family:var(--display)}
+body{overflow:hidden}button,input,select,textarea{font:inherit}button{transition:transform .18s ease,background .18s ease,border-color .18s ease,box-shadow .18s ease}button:hover{transform:translateY(-1px)}
+#app{height:100%}.shell{display:grid;grid-template-columns:420px minmax(0,1fr);height:100%}.sidebar{border-right:1px solid var(--line);background:linear-gradient(180deg,rgba(14,20,31,.98),rgba(10,15,24,.94));padding:18px;overflow:auto}.main{display:grid;grid-template-rows:auto auto minmax(0,1fr);padding:18px;gap:14px;overflow:hidden;position:relative}
+.brand h1{margin:0;font-size:34px;letter-spacing:.08em;text-transform:uppercase}.brand p{margin:8px 0 0;color:var(--muted);line-height:1.45}.status{padding:12px 14px;border:1px solid rgba(122,215,255,.16);background:linear-gradient(180deg,rgba(255,255,255,.045),rgba(255,255,255,.02));min-height:46px;color:var(--muted);border-radius:14px}.status.warn{color:#ffd7bf;border-color:rgba(255,123,84,.45);background:rgba(255,123,84,.08)}
+.grid{display:grid;gap:12px}.grid.two{grid-template-columns:1fr 1fr}.field{display:grid;gap:6px}.field label{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:#b6c6d8}input[type=text],select,textarea{width:100%;background:rgba(255,255,255,.035);color:var(--text);border:1px solid rgba(122,215,255,.12);padding:11px 12px;border-radius:12px;outline:none}input[type=text]:focus,select:focus,textarea:focus{border-color:rgba(82,227,194,.48);box-shadow:0 0 0 1px rgba(82,227,194,.28)}textarea{min-height:78px;resize:vertical}input[type=range]{width:100%}input[type=checkbox]{accent-color:var(--accent)}.toggle{display:flex;gap:8px;align-items:center;color:var(--muted);font-size:14px}
 .sliders{display:grid;grid-template-columns:1fr 1fr;gap:10px}.slider label{display:flex;justify-content:space-between}.slider output{color:var(--accent);font-family:var(--mono)}
-.actions{display:flex;flex-wrap:wrap;gap:10px}.actions button,.tabbar button,.copybar button{border:1px solid var(--line);background:rgba(255,255,255,.04);color:var(--text);padding:10px 14px;border-radius:999px;cursor:pointer}.actions .primary{background:linear-gradient(135deg,#23c6a9,#118ab2);border-color:transparent}.actions .danger{background:linear-gradient(135deg,#ff7b54,#f95738);border-color:transparent}
-.summary{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px}.chip{border:1px solid var(--line);background:rgba(255,255,255,.03);padding:10px 12px;border-radius:12px}.chip .k{display:block;font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em}.chip .v{display:block;margin-top:5px;font-size:14px}
-.workspace{display:grid;grid-template-rows:auto minmax(0,1fr);min-height:0}.tabbar{display:flex;gap:8px;flex-wrap:wrap}.tabbar button.active{background:rgba(82,227,194,.14);border-color:rgba(82,227,194,.45);color:#dffff7}.panes{display:grid;min-height:0}.pane{display:none;min-height:0;border:1px solid var(--line);background:rgba(15,22,33,.92);border-radius:18px;overflow:hidden}.pane.active{display:grid;grid-template-rows:auto minmax(0,1fr)}
-.pane-head{display:flex;justify-content:space-between;align-items:center;padding:14px 16px;border-bottom:1px solid var(--line)}.pane-head h2{margin:0;font-size:18px;letter-spacing:.05em;text-transform:uppercase}.pane-body{padding:16px;overflow:auto}.copybar{display:flex;gap:8px;flex-wrap:wrap}
-.legend{margin:0 0 14px;color:var(--muted);font-size:13px;line-height:1.4}.line-row{display:grid;grid-template-columns:minmax(0,1fr) 260px;gap:14px;padding:10px 12px;border-radius:14px;border:1px solid rgba(255,255,255,.04);margin-bottom:8px}.line-row.tone-anchor{background:rgba(82,227,194,.07);border-color:rgba(82,227,194,.2)}.line-row.tone-punch{background:rgba(255,123,84,.08);border-color:rgba(255,123,84,.2)}.line-row.tone-scene{background:rgba(80,140,255,.07);border-color:rgba(80,140,255,.18)}.line-row.tone-tighten{background:rgba(255,107,122,.08);border-color:rgba(255,107,122,.26)}.line-row.role-section,.line-row.role-title,.line-row.role-label{grid-template-columns:1fr}.line-row.role-section .line-text,.line-row.role-title .line-text,.line-row.role-label .line-text{font-weight:700;text-transform:uppercase;letter-spacing:.06em}
-.line-main{display:grid;gap:8px;min-width:0}.line-text{font-family:var(--mono);white-space:pre-wrap;line-height:1.55;word-break:break-word}.line-note{font-size:13px;color:#d4deea;line-height:1.45}.line-note.empty{display:none}.line-flags{display:flex;flex-wrap:wrap;gap:6px}.line-flag{font-size:11px;padding:4px 8px;border-radius:999px;background:rgba(255,255,255,.08);color:#f7d7dd}.line-gap{height:10px}.rhyme-token{padding:0 1px;border-radius:4px;background:color-mix(in srgb,var(--rhyme) 18%, transparent);box-shadow:0 0 0 1px color-mix(in srgb,var(--rhyme) 55%, transparent);color:var(--rhyme)}
+.actions{display:flex;flex-wrap:wrap;gap:10px}.actions button,.tabbar button,.copybar button,.line-inline-actions button,.line-panel-actions button,.assistant-actions button,.assistant-tools button{border:1px solid rgba(122,215,255,.14);background:rgba(255,255,255,.045);color:var(--text);padding:10px 14px;border-radius:999px;cursor:pointer}
+.actions .primary{background:linear-gradient(135deg,#23c6a9,#118ab2);border-color:transparent;box-shadow:0 14px 32px rgba(17,138,178,.25)}.actions .danger{background:linear-gradient(135deg,#ff7b54,#f95738);border-color:transparent}
+.summary{display:grid;grid-template-columns:repeat(10,minmax(0,1fr));gap:10px}.chip{border:1px solid rgba(122,215,255,.12);background:linear-gradient(180deg,rgba(255,255,255,.04),rgba(255,255,255,.02));padding:10px 12px;border-radius:14px;min-height:72px;box-shadow:var(--shadow)}.chip .k{display:block;font-size:11px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em}.chip .v{display:block;margin-top:6px;font-size:14px;line-height:1.35}
+.workspace{display:grid;grid-template-rows:auto minmax(0,1fr);min-height:0}.tabbar{display:flex;gap:8px;flex-wrap:wrap}.tabbar button.active{background:rgba(82,227,194,.14);border-color:rgba(82,227,194,.45);color:#dffff7}.panes{display:grid;min-height:0}.pane{display:none;min-height:0;border:1px solid rgba(122,215,255,.12);background:linear-gradient(180deg,rgba(15,22,33,.96),rgba(10,15,23,.92));border-radius:20px;overflow:hidden;box-shadow:var(--shadow)}.pane.active{display:grid;grid-template-rows:auto minmax(0,1fr)}
+.pane-head{display:flex;justify-content:space-between;align-items:center;padding:14px 16px;border-bottom:1px solid rgba(122,215,255,.12)}.pane-head h2{margin:0;font-size:18px;letter-spacing:.05em;text-transform:uppercase}.pane-body{padding:16px;overflow:auto}.copybar{display:flex;gap:8px;flex-wrap:wrap}
+.output-layout{display:grid;grid-template-columns:minmax(0,1fr) 320px;gap:16px;min-height:0}.output-main{min-width:0}.legend{margin:0 0 14px;color:var(--muted);font-size:13px;line-height:1.45}
+.line-row{display:grid;grid-template-columns:minmax(0,1fr) 250px;gap:14px;padding:10px 12px;border-radius:16px;border:1px solid rgba(255,255,255,.04);margin-bottom:8px;background:rgba(255,255,255,.015)}.line-row.is-selectable{cursor:pointer}.line-row.selected{border-color:rgba(82,227,194,.55);box-shadow:0 0 0 1px rgba(82,227,194,.34),0 20px 40px rgba(0,0,0,.2)}.line-row.is-keep{border-color:rgba(82,227,194,.26);background:rgba(82,227,194,.07)}.line-row.tone-anchor{background:rgba(82,227,194,.07);border-color:rgba(82,227,194,.2)}.line-row.tone-punch{background:rgba(255,123,84,.08);border-color:rgba(255,123,84,.2)}.line-row.tone-scene{background:rgba(80,140,255,.07);border-color:rgba(80,140,255,.18)}.line-row.tone-tighten{background:rgba(255,107,122,.08);border-color:rgba(255,107,122,.26)}.line-row.role-section,.line-row.role-title,.line-row.role-label{grid-template-columns:1fr}.line-row.role-section .line-text,.line-row.role-title .line-text,.line-row.role-label .line-text{font-weight:700;text-transform:uppercase;letter-spacing:.06em}
+.line-main{display:grid;gap:8px;min-width:0}.line-text{font-family:var(--mono);white-space:pre-wrap;line-height:1.55;word-break:break-word}.line-note{font-size:13px;color:#d4deea;line-height:1.45}.line-note.empty{display:none}.line-flags{display:flex;flex-wrap:wrap;gap:6px;min-height:20px}.line-flag{font-size:11px;padding:4px 8px;border-radius:999px;background:rgba(255,255,255,.08);color:#f7d7dd}.line-flag.keep-flag{background:rgba(82,227,194,.15);color:#dffff7}.line-gap{height:10px}.line-inline-actions{display:flex;gap:8px;flex-wrap:wrap}.line-inline-actions button{padding:7px 11px;background:rgba(255,255,255,.03)}.rhyme-token{padding:0 1px;border-radius:4px;background:color-mix(in srgb,var(--rhyme) 18%, transparent);box-shadow:0 0 0 1px color-mix(in srgb,var(--rhyme) 55%, transparent);color:var(--rhyme)}
+.line-panel{border:1px solid rgba(122,215,255,.12);border-radius:18px;background:linear-gradient(180deg,rgba(255,255,255,.04),rgba(255,255,255,.015));padding:14px;display:grid;grid-template-rows:auto auto 1fr auto;gap:12px;min-height:0}.line-panel h3{margin:0;font-size:15px;letter-spacing:.06em;text-transform:uppercase}.line-panel .muted{color:var(--muted);font-size:13px;line-height:1.45}.line-panel-meta{display:flex;flex-wrap:wrap;gap:8px}.line-panel-meta .pill{padding:5px 9px;border-radius:999px;background:rgba(255,255,255,.06);font-size:11px;letter-spacing:.06em;text-transform:uppercase}.line-panel textarea{min-height:150px;font-family:var(--mono)}.line-panel-actions{display:flex;flex-wrap:wrap;gap:8px}.line-panel-actions .danger{background:rgba(249,87,56,.14);border-color:rgba(249,87,56,.34)}.line-panel-actions .accent{background:rgba(82,227,194,.12);border-color:rgba(82,227,194,.34)}
+.assistant-shell{position:fixed;right:22px;bottom:18px;width:min(360px,calc(100vw - 24px));background:linear-gradient(180deg,rgba(12,18,27,.98),rgba(7,11,16,.98));border:1px solid rgba(122,215,255,.16);border-radius:20px;box-shadow:0 30px 80px rgba(0,0,0,.45);display:grid;grid-template-rows:auto minmax(160px,1fr) auto auto auto;gap:10px;padding:14px;z-index:30}.assistant-head{display:flex;justify-content:space-between;align-items:center;gap:12px}.assistant-head h3{margin:0;font-size:15px;letter-spacing:.08em;text-transform:uppercase}.assistant-head label{display:flex;gap:8px;align-items:center;color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.08em}.assistant-log{display:grid;gap:8px;max-height:280px;overflow:auto;padding-right:4px}.assistant-msg{border-radius:16px;padding:10px 12px;line-height:1.45;font-size:14px}.assistant-msg.user{background:rgba(122,215,255,.12)}.assistant-msg.assistant{background:rgba(82,227,194,.1)}.assistant-msg .assistant-command{display:inline-flex;margin-top:8px;padding:4px 8px;border-radius:999px;background:rgba(255,255,255,.08);font-size:11px;letter-spacing:.06em;text-transform:uppercase}.assistant-tools{display:flex;justify-content:space-between;align-items:center;gap:8px;color:var(--muted);font-size:12px}.assistant-tools button.recording{background:rgba(249,87,56,.15);border-color:rgba(249,87,56,.4)}.assistant-input{min-height:76px}.assistant-actions{display:flex;gap:8px}.assistant-actions button.primary{background:linear-gradient(135deg,#23c6a9,#118ab2);border-color:transparent}.assistant-actions button.secondary{background:rgba(255,255,255,.05)}
 pre{margin:0;font-family:var(--mono);white-space:pre-wrap;line-height:1.5}.hidden{display:none!important}
-@media (max-width:1200px){.shell{grid-template-columns:380px minmax(0,1fr)}.summary{grid-template-columns:repeat(3,minmax(0,1fr))}.line-row{grid-template-columns:1fr}}
-@media (max-width:920px){body{overflow:auto}.shell{display:block;height:auto}.sidebar,.main{height:auto;overflow:visible}.summary{grid-template-columns:repeat(2,minmax(0,1fr))}.sliders,.grid.two{grid-template-columns:1fr}}
+@media (max-width:1400px){.summary{grid-template-columns:repeat(5,minmax(0,1fr))}}
+@media (max-width:1200px){.shell{grid-template-columns:380px minmax(0,1fr)}.line-row{grid-template-columns:1fr}.output-layout{grid-template-columns:1fr}.assistant-shell{width:min(340px,calc(100vw - 18px));right:12px;bottom:12px}}
+@media (max-width:920px){body{overflow:auto}.shell{display:block;height:auto}.sidebar,.main{height:auto;overflow:visible}.summary{grid-template-columns:repeat(2,minmax(0,1fr))}.sliders,.grid.two{grid-template-columns:1fr}.assistant-shell{position:static;width:100%;margin-top:14px}.main{padding-bottom:18px}}
 `;
 }
 
@@ -1123,10 +1479,19 @@ function buildAppScript() {
   const app = $("app");
   let currentResult = null;
   let currentModels = [];
+  let currentKeepLines = Array.isArray(INITIAL.keepLines) ? INITIAL.keepLines.slice() : [];
+  let selectedLineIndex = -1;
+  let assistantHistory = [
+    { role: "assistant", content: "Ask me to generate, polish, fix diagnostics, save, or load. The mic button records and sends a transcript." }
+  ];
+  let mediaRecorder = null;
+  let mediaStream = null;
+  let mediaChunks = [];
+
   app.innerHTML = [
     '<div class="shell">',
       '<aside class="sidebar">',
-        '<div class="brand"><div><h1>Barz UI</h1><p>Full selector surface, annotated rhyme view, punch notes, and a diagnostics fixer that keeps pushing until the draft clears or hits a safe cap.</p></div></div>',
+        '<div class="brand"><div><h1>Barz UI</h1><p>Diagnostics-safe repairs, line-level controls, token tracking, and a corner assistant that can talk, listen, and run workspace commands.</p></div></div>',
         '<div id="status" class="status">Ready.</div>',
         '<div class="grid" style="margin-top:14px">',
           '<div class="grid two">',
@@ -1204,7 +1569,11 @@ function buildAppScript() {
           '<div class="chip"><span class="k">Score</span><span class="v" id="chipScore">0</span></div>',
           '<div class="chip"><span class="k">Bad</span><span class="v" id="chipBad">0</span></div>',
           '<div class="chip"><span class="k">Warn</span><span class="v" id="chipWarn">0</span></div>',
-          '<div class="chip"><span class="k">Tokens</span><span class="v" id="chipTokens">0</span></div>',
+          '<div class="chip"><span class="k">Request</span><span class="v" id="chipRequest">0</span></div>',
+          '<div class="chip"><span class="k">Session</span><span class="v" id="chipSession">0</span></div>',
+          '<div class="chip"><span class="k">Project</span><span class="v" id="chipProject">0</span></div>',
+          '<div class="chip"><span class="k">Cost</span><span class="v" id="chipCost">$0.000000</span></div>',
+          '<div class="chip"><span class="k">Budget</span><span class="v" id="chipBudget">0 / 0</span></div>',
         '</div>',
         '<section class="workspace">',
           '<div class="tabbar">',
@@ -1215,16 +1584,34 @@ function buildAppScript() {
             '<button data-tab="cli">CLI Mirror</button>',
           '</div>',
           '<div class="panes">',
-            '<div id="pane-output" class="pane active"><div class="pane-head"><h2>Output</h2><div class="copybar"><button data-copy="outputHtml">Copy Output</button><button data-copy="all">Copy All</button></div></div><div class="pane-body"><p class="legend">Rhyme colors show recurring families. Side notes call out anchor lines, punches, scene detail, and any bars that still need tightening.</p><div id="outputHtml"></div></div></div>',
+            '<div id="pane-output" class="pane active"><div class="pane-head"><h2>Output</h2><div class="copybar"><button data-copy="outputHtml">Copy Output</button><button data-copy="all">Copy All</button></div></div><div class="pane-body"><div class="output-layout"><div class="output-main"><p class="legend">Click any bar to lock it, delete it, or rewrite it. Keep lines are protected from fix and polish passes.</p><div id="outputHtml"></div></div><aside class="line-panel"><div><h3>Line Actions</h3><div class="muted" id="lineHint">Select a bar to edit or protect it.</div></div><div class="line-panel-meta" id="lineMeta"></div><textarea id="lineEditor" placeholder="Selected line text appears here."></textarea><div class="line-panel-actions"><button id="lineKeepToggle" class="accent">Keep</button><button id="lineDelete" class="danger">Delete</button><button id="lineApply">Apply Edit</button></div></aside></div></div></div>',
             '<div id="pane-diagnostics" class="pane"><div class="pane-head"><h2>Diagnostics</h2><div class="copybar"><button data-copy="diagnosticsText">Copy Diagnostics</button></div></div><div class="pane-body"><pre id="diagnosticsText"></pre></div></div>',
             '<div id="pane-blueprint" class="pane"><div class="pane-head"><h2>Blueprint</h2><div class="copybar"><button data-copy="blueprintText">Copy Blueprint</button></div></div><div class="pane-body"><pre id="blueprintText"></pre></div></div>',
             '<div id="pane-score" class="pane"><div class="pane-head"><h2>Score</h2><div class="copybar"><button data-copy="scoreText">Copy Score</button></div></div><div class="pane-body"><pre id="scoreText"></pre></div></div>',
             '<div id="pane-cli" class="pane"><div class="pane-head"><h2>CLI Mirror</h2><div class="copybar"><button data-copy="cliText">Copy CLI</button></div></div><div class="pane-body"><pre id="cliText"></pre></div></div>',
           '</div>',
         '</section>',
+        '<section class="assistant-shell">',
+          '<div class="assistant-head"><h3>Corner Assistant</h3><label><input id="assistantTts" type="checkbox" /> TTS</label></div>',
+          '<div id="assistantLog" class="assistant-log"></div>',
+          '<div class="assistant-tools"><button id="assistantMic" type="button">Mic</button><span id="assistantMicState">Idle</span></div>',
+          '<textarea id="assistantInput" class="assistant-input" placeholder="Ask for a generate, polish, fix, save, or load command."></textarea>',
+          '<div class="assistant-actions"><button id="assistantSend" class="primary" type="button">Send</button><button id="assistantClear" class="secondary" type="button">Clear</button></div>',
+        '</section>',
       '</main>',
     '</div>'
   ].join("");
+
+  function escapeHtml(value){
+    return String(value || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+  function normalizeKeepLines(lines){
+    return Array.from(new Set((Array.isArray(lines) ? lines : []).map((item)=>Number(item)).filter((item)=>Number.isInteger(item) && item >= 0))).sort((a,b)=>a-b);
+  }
   function setStatus(text, warn){
     const el = $("status");
     el.textContent = text || "";
@@ -1235,7 +1622,28 @@ function buildAppScript() {
     const output = $(id + "Value");
     output.textContent = input.value;
   }
+  function formatCost(value){
+    const amount = Number(value || 0);
+    if (!amount) return "$0.000000";
+    if (amount >= 1) return "$" + amount.toFixed(2);
+    if (amount >= 0.01) return "$" + amount.toFixed(4);
+    return "$" + amount.toFixed(6);
+  }
+  function renderUsage(usage, usageMeta){
+    $("chipRequest").textContent = String((usage && usage.totalTokens) || 0);
+    $("chipSession").textContent = String((usageMeta && usageMeta.session && usageMeta.session.totalTokens) || 0);
+    $("chipProject").textContent = String((usageMeta && usageMeta.project && usageMeta.project.totalTokens) || 0);
+    const requestCost = (usageMeta && usageMeta.lastCostUsd) || (usage && usage.costUsd) || 0;
+    const projectCost = (usageMeta && usageMeta.project && usageMeta.project.costUsd) || 0;
+    $("chipCost").textContent = formatCost(requestCost) + " req | " + formatCost(projectCost) + " proj";
+    if (usageMeta) {
+      $("chipBudget").textContent = String((usageMeta.session && usageMeta.session.totalTokens) || 0) + " / " + String(usageMeta.budget || 0) + " | ctx " + String(usageMeta.contextLimit || 0);
+    } else {
+      $("chipBudget").textContent = "0 / 0";
+    }
+  }
   function applyForm(form){
+    currentKeepLines = normalizeKeepLines(form.keepLines);
     $("target").value = form.target;
     $("lane").value = form.lane;
     $("projectName").value = form.projectName || "";
@@ -1263,6 +1671,7 @@ function buildAppScript() {
     $("cornyFilter").checked = !!form.cornyFilter;
     $("originalityGuard").checked = !!form.originalityGuard;
     if (currentModels.find((item) => item.id === form.model)) $("model").value = form.model;
+    renderLinePanel();
   }
   function collectForm(){
     return {
@@ -1282,6 +1691,7 @@ function buildAppScript() {
       explicit: $("explicit").checked,
       cornyFilter: $("cornyFilter").checked,
       originalityGuard: $("originalityGuard").checked,
+      keepLines: normalizeKeepLines(currentKeepLines),
       sliders: {
         rhymeDensity: Number($("rhymeDensity").value),
         internalDensity: Number($("internalDensity").value),
@@ -1310,8 +1720,74 @@ function buildAppScript() {
       }
     };
   }
+  function lineViewAt(index){
+    return currentResult && currentResult.lineViews ? currentResult.lineViews.find((item)=>item.index === index) : null;
+  }
+  function bindLineInteractions(){
+    const container = $("outputHtml");
+    container.querySelectorAll(".line-row.is-selectable").forEach((row)=>{
+      row.addEventListener("click", (event)=>{
+        const button = event.target.closest("button[data-line-action]");
+        if (button) event.stopPropagation();
+        const index = Number(row.getAttribute("data-line-index"));
+        if (Number.isInteger(index)) selectLine(index);
+      });
+    });
+    container.querySelectorAll("button[data-line-action='select']").forEach((button)=>{
+      button.addEventListener("click", (event)=>{
+        event.preventDefault();
+        event.stopPropagation();
+        const index = Number(button.getAttribute("data-line-index"));
+        if (Number.isInteger(index)) selectLine(index);
+      });
+    });
+  }
+  function renderLinePanel(){
+    const view = lineViewAt(selectedLineIndex);
+    const meta = $("lineMeta");
+    const editor = $("lineEditor");
+    const hint = $("lineHint");
+    const keepBtn = $("lineKeepToggle");
+    const deleteBtn = $("lineDelete");
+    const applyBtn = $("lineApply");
+    document.querySelectorAll(".line-row.selected").forEach((row)=>row.classList.remove("selected"));
+    if (Number.isInteger(selectedLineIndex) && selectedLineIndex >= 0) {
+      const row = $("outputHtml").querySelector(".line-row[data-line-index='" + selectedLineIndex + "']");
+      if (row) row.classList.add("selected");
+    }
+    if (!view || view.role !== "bar") {
+      meta.innerHTML = "";
+      editor.value = "";
+      editor.disabled = true;
+      keepBtn.disabled = true;
+      deleteBtn.disabled = true;
+      applyBtn.disabled = true;
+      hint.textContent = currentResult ? "Select a bar to keep, delete, or rewrite it." : "Generate or load a draft first.";
+      return;
+    }
+    const kept = currentKeepLines.includes(view.index);
+    meta.innerHTML = [
+      '<span class="pill">Line ' + (view.index + 1) + '</span>',
+      '<span class="pill">' + escapeHtml(view.tone) + '</span>',
+      '<span class="pill">' + escapeHtml(kept ? "kept" : "editable") + '</span>'
+    ].concat((view.flags || []).map((flag)=>'<span class="pill">' + escapeHtml(flag) + '</span>')).join("");
+    editor.disabled = false;
+    keepBtn.disabled = false;
+    deleteBtn.disabled = false;
+    applyBtn.disabled = false;
+    editor.value = view.text;
+    keepBtn.textContent = kept ? "Unkeep" : "Keep";
+    hint.textContent = kept
+      ? "This line is protected. Fix and polish will skip it until you unkeep it."
+      : (view.note || "Direct edit the bar, then preview diagnostics and score.");
+  }
+  function selectLine(index){
+    selectedLineIndex = index;
+    renderLinePanel();
+  }
   function renderResult(result){
     currentResult = result;
+    currentKeepLines = normalizeKeepLines(result.keepLines || currentKeepLines);
     $("outputHtml").innerHTML = result.renderedTextHtml || "";
     $("diagnosticsText").textContent = result.diagnostics.text || "";
     $("blueprintText").textContent = result.blueprintText || "";
@@ -1322,11 +1798,27 @@ function buildAppScript() {
     $("chipScore").textContent = String(result.score.score);
     $("chipBad").textContent = String(result.diagnostics.summary.bad);
     $("chipWarn").textContent = String(result.diagnostics.summary.warn);
-    $("chipTokens").textContent = String((result.usage && result.usage.totalTokens) || 0);
+    renderUsage(result.usage, result.usageMeta);
+    if (selectedLineIndex >= result.lineViews.length) selectedLineIndex = result.lineViews.length - 1;
+    bindLineInteractions();
+    renderLinePanel();
     setStatus(result.warning ? result.warning : "Ready.", !!result.warning);
   }
   function currentText(){
     return currentResult ? currentResult.text : "";
+  }
+  function replaceLine(text, index, nextLine){
+    const lines = String(text || "").split(/\\r?\\n/);
+    lines[index] = nextLine;
+    return lines.join("\\n");
+  }
+  function removeLine(text, index){
+    const lines = String(text || "").split(/\\r?\\n/);
+    lines.splice(index, 1);
+    return lines.join("\\n");
+  }
+  function reindexKeepLinesAfterDelete(index){
+    currentKeepLines = normalizeKeepLines(currentKeepLines.filter((item)=>item !== index).map((item)=>item > index ? item - 1 : item));
   }
   async function post(url, body){
     const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -1334,18 +1826,32 @@ function buildAppScript() {
     if (!res.ok) throw new Error(data.error || "Request failed");
     return data;
   }
-  async function run(endpoint, pending){
+  async function previewText(nextText, pending){
+    setStatus(pending, false);
+    try {
+      const form = collectForm();
+      const result = await post("/api/preview", { form: form, text: nextText });
+      if (result.form) applyForm(result.form);
+      if (result.result) renderResult(result.result);
+      else renderResult(result);
+    } catch (error) {
+      setStatus(String(error && error.message ? error.message : error), true);
+    }
+  }
+  async function run(endpoint, pending, overrideText){
     setStatus(pending, false);
     try {
       const payload = collectForm();
-      const body = { form: payload, text: currentText() };
+      const body = { form: payload, text: typeof overrideText === "string" ? overrideText : currentText() };
       const result = await post(endpoint, body);
       if (result.form) applyForm(result.form);
       if (result.result) renderResult(result.result);
       else if (result.text || result.renderedTextHtml) renderResult(result);
-      if (result.projects) await refreshProjects();
+      if (result.projects) await refreshProjects(true);
+      return result;
     } catch (error) {
       setStatus(String(error && error.message ? error.message : error), true);
+      throw error;
     }
   }
   async function refreshModels(){
@@ -1353,17 +1859,17 @@ function buildAppScript() {
     const data = await res.json();
     currentModels = data.models || [];
     const select = $("model");
-    select.innerHTML = currentModels.map((item)=>'<option value="'+item.id+'">'+item.id+'</option>').join("");
+    select.innerHTML = currentModels.map((item)=>'<option value="' + item.id + '">' + item.id + '</option>').join("");
     const desired = (INITIAL.model || data.selected || "").trim();
     if (desired) select.value = desired;
   }
-  async function refreshProjects(){
+  async function refreshProjects(silent){
     try {
       const res = await fetch("/api/projects");
       const data = await res.json();
-      setStatus("Projects: " + ((data.projects || []).join(", ") || "none yet"), false);
+      if (!silent) setStatus("Projects: " + ((data.projects || []).join(", ") || "none yet"), false);
     } catch {
-      setStatus("Project list unavailable.", true);
+      if (!silent) setStatus("Project list unavailable.", true);
     }
   }
   async function saveProject(){
@@ -1416,6 +1922,139 @@ function buildAppScript() {
       setStatus("Clipboard copy failed.", true);
     }
   }
+  async function toggleKeepSelectedLine(){
+    if (!currentResult || selectedLineIndex < 0) return setStatus("Select a line first.", true);
+    const exists = currentKeepLines.includes(selectedLineIndex);
+    currentKeepLines = exists
+      ? currentKeepLines.filter((item)=>item !== selectedLineIndex)
+      : currentKeepLines.concat(selectedLineIndex);
+    currentKeepLines = normalizeKeepLines(currentKeepLines);
+    await previewText(currentText(), exists ? "Line unlocked." : "Line locked from fix and polish.");
+  }
+  async function applyLineEdit(){
+    if (!currentResult || selectedLineIndex < 0) return setStatus("Select a line first.", true);
+    const nextText = replaceLine(currentText(), selectedLineIndex, $("lineEditor").value);
+    await previewText(nextText, "Previewing edited line...");
+  }
+  async function deleteSelectedLine(){
+    if (!currentResult || selectedLineIndex < 0) return setStatus("Select a line first.", true);
+    const nextText = removeLine(currentText(), selectedLineIndex);
+    reindexKeepLinesAfterDelete(selectedLineIndex);
+    selectedLineIndex = Math.max(0, selectedLineIndex - 1);
+    await previewText(nextText, "Removing line...");
+  }
+  function renderAssistantLog(){
+    $("assistantLog").innerHTML = assistantHistory.map((item)=>{
+      const command = item.command ? '<span class="assistant-command">' + escapeHtml(item.command) + '</span>' : '';
+      return '<div class="assistant-msg ' + item.role + '"><div>' + escapeHtml(item.content) + '</div>' + command + '</div>';
+    }).join("");
+    $("assistantLog").scrollTop = $("assistantLog").scrollHeight;
+  }
+  function speakAssistant(text){
+    if (!$("assistantTts").checked || !("speechSynthesis" in window)) return;
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(String(text || ""));
+    utter.rate = 1;
+    utter.pitch = 1;
+    window.speechSynthesis.speak(utter);
+  }
+  function syncAssistantUsage(data){
+    if (currentResult) {
+      currentResult.usage = data.usage || currentResult.usage;
+      currentResult.usageMeta = data.usageMeta || currentResult.usageMeta;
+    }
+    renderUsage(data.usage || (currentResult && currentResult.usage), data.usageMeta || (currentResult && currentResult.usageMeta));
+  }
+  async function runAssistantCommand(command){
+    if (command === "generate") return run("/api/generate", "Assistant generating...");
+    if (command === "polish") return run("/api/polish", "Assistant polishing...");
+    if (command === "fix") return run("/api/fix-diagnostics", "Assistant fixing diagnostics...");
+    if (command === "ideal") return run("/api/ideal-pass", "Assistant finding the strongest pass...");
+    if (command === "save") return saveProject();
+    if (command === "load") return loadProject();
+  }
+  async function sendAssistant(prefill){
+    const input = $("assistantInput");
+    const content = String(prefill || input.value || "").trim();
+    if (!content) return;
+    assistantHistory.push({ role: "user", content: content });
+    renderAssistantLog();
+    input.value = "";
+    setStatus("Assistant thinking...", false);
+    try {
+      const data = await post("/api/assistant/chat", {
+        form: collectForm(),
+        text: currentText(),
+        history: assistantHistory.map((item)=>({ role: item.role, content: item.content }))
+      });
+      assistantHistory.push({ role: "assistant", content: data.reply || "", command: data.command || null });
+      renderAssistantLog();
+      syncAssistantUsage(data);
+      speakAssistant(data.reply || "");
+      if (data.command) {
+        setStatus("Assistant triggered " + data.command + ".", false);
+        await runAssistantCommand(data.command);
+      } else {
+        setStatus("Assistant ready.", false);
+      }
+    } catch (error) {
+      setStatus(String(error && error.message ? error.message : error), true);
+    }
+  }
+  function blobToDataUrl(blob){
+    return new Promise((resolve, reject)=>{
+      const reader = new FileReader();
+      reader.onload = ()=>resolve(String(reader.result || ""));
+      reader.onerror = ()=>reject(reader.error || new Error("FileReader failed"));
+      reader.readAsDataURL(blob);
+    });
+  }
+  async function stopMicAndSend(){
+    const blob = new Blob(mediaChunks, { type: (mediaRecorder && mediaRecorder.mimeType) || "audio/webm" });
+    mediaChunks = [];
+    if (mediaStream) mediaStream.getTracks().forEach((track)=>track.stop());
+    mediaStream = null;
+    $("assistantMic").classList.remove("recording");
+    $("assistantMicState").textContent = "Transcribing...";
+    try {
+      const audioBase64 = await blobToDataUrl(blob);
+      const data = await post("/api/assistant/transcribe", {
+        audioBase64: audioBase64,
+        mimeType: blob.type || "audio/webm"
+      });
+      $("assistantMicState").textContent = "Transcribed";
+      $("assistantInput").value = data.text || "";
+      if ((data.text || "").trim()) await sendAssistant(data.text);
+    } catch (error) {
+      $("assistantMicState").textContent = "Mic failed";
+      setStatus(String(error && error.message ? error.message : error), true);
+    }
+  }
+  async function toggleMic(){
+    if (mediaRecorder && mediaRecorder.state === "recording") {
+      mediaRecorder.stop();
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      return setStatus("Browser audio capture is unavailable here.", true);
+    }
+    try {
+      mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaChunks = [];
+      mediaRecorder = new MediaRecorder(mediaStream);
+      mediaRecorder.addEventListener("dataavailable", (event)=>{
+        if (event.data && event.data.size) mediaChunks.push(event.data);
+      });
+      mediaRecorder.addEventListener("stop", stopMicAndSend);
+      mediaRecorder.start();
+      $("assistantMic").classList.add("recording");
+      $("assistantMicState").textContent = "Recording...";
+      setStatus("Recording assistant input...", false);
+    } catch (error) {
+      setStatus(String(error && error.message ? error.message : error), true);
+    }
+  }
+
   document.querySelectorAll(".tabbar button").forEach((btn)=>{
     btn.addEventListener("click", ()=>{
       const activeTab = btn.getAttribute("data-tab");
@@ -1431,14 +2070,37 @@ function buildAppScript() {
   ["rhymeDensity","internalDensity","wordplayDensity","imageryIntensity","narrativeComplexity","polishIntensity","gangsterMeter","idiomIntensity","homophoneIntensity"].forEach((id)=>{
     $(id).addEventListener("input", ()=>syncSlider(id));
   });
+
   $("generate").addEventListener("click", ()=>run("/api/generate", "Generating..."));
   $("fixDiagnostics").addEventListener("click", ()=>run("/api/fix-diagnostics", "Fixing diagnostics..."));
   $("polish").addEventListener("click", ()=>run("/api/polish", "Polishing..."));
   $("idealPass").addEventListener("click", ()=>run("/api/ideal-pass", "Finding closest-to-100 pass..."));
   $("saveProject").addEventListener("click", saveProject);
   $("loadProject").addEventListener("click", loadProject);
-  $("refreshProjects").addEventListener("click", refreshProjects);
-  refreshModels().then(()=>applyForm(INITIAL)).then(refreshProjects);
+  $("refreshProjects").addEventListener("click", ()=>refreshProjects(false));
+  $("lineKeepToggle").addEventListener("click", toggleKeepSelectedLine);
+  $("lineDelete").addEventListener("click", deleteSelectedLine);
+  $("lineApply").addEventListener("click", applyLineEdit);
+  $("assistantSend").addEventListener("click", ()=>sendAssistant());
+  $("assistantClear").addEventListener("click", ()=>{
+    assistantHistory = assistantHistory.slice(0, 1);
+    renderAssistantLog();
+    $("assistantInput").value = "";
+  });
+  $("assistantMic").addEventListener("click", toggleMic);
+  $("assistantInput").addEventListener("keydown", (event)=>{
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      sendAssistant();
+    }
+  });
+
+  renderAssistantLog();
+  refreshModels()
+    .then(()=>applyForm(INITIAL))
+    .then(()=>refreshProjects(true))
+    .then(()=>renderLinePanel())
+    .catch((error)=>setStatus(String(error && error.message ? error.message : error), true));
 })();`;
 }
 
@@ -1447,6 +2109,36 @@ export async function startBarzUi(options: BarzUiOptions = {}) {
   const port = typeof options.port === "number" ? options.port : 3218;
   const defaultModel = options.model || DEFAULT_MODEL;
   const initial = buildDefaultForm(defaultModel);
+  const sessionUsage = EMPTY_USAGE();
+  const sessionProjectUsage = new Map<string, TokenUsage>();
+  const usageKey = (projectName: string) => compactWhitespace(projectName) || "__untitled__";
+  const activeProjectUsage = (projectName: string) => {
+    const name = compactWhitespace(projectName);
+    if (name) return projectUsageForName(name);
+    return cloneUsage(sessionProjectUsage.get(usageKey(projectName)));
+  };
+  const recordUsage = (projectName: string, usage: TokenUsage) => {
+    const clean = cloneUsage(usage);
+    if (!clean.totalTokens && !clean.costUsd) return activeProjectUsage(projectName);
+    mergeUsage(sessionUsage, clean);
+    const key = usageKey(projectName);
+    const projectSessionUsage = sessionProjectUsage.get(key) || EMPTY_USAGE();
+    mergeUsage(projectSessionUsage, clean);
+    sessionProjectUsage.set(key, projectSessionUsage);
+    if (compactWhitespace(projectName)) {
+      return mergeUsageIntoProject(projectName, clean);
+    }
+    return cloneUsage(projectSessionUsage);
+  };
+  const workspaceResult = (
+    text: string,
+    session: WorkspaceSession,
+    meta: { mode: WorkspaceResult["mode"]; usage: TokenUsage; warning?: string }
+  ) => buildWorkspaceResultFromText(text, session, {
+    ...meta,
+    sessionUsage,
+    projectUsage: activeProjectUsage(session.projectName)
+  });
   const server = http.createServer(async (req, res) => {
     try {
       const method = req.method || "GET";
@@ -1466,7 +2158,18 @@ export async function startBarzUi(options: BarzUiOptions = {}) {
         const form = parseForm(body.form || body, defaultModel);
         const session = formToSession(form);
         const generated = await generateTarget(session);
-        return json(res, 200, buildWorkspaceResultFromText(generated.text, session, generated));
+        recordUsage(session.projectName, generated.usage);
+        return json(res, 200, workspaceResult(generated.text, session, generated));
+      }
+
+      if (method === "POST" && url === "/api/preview") {
+        const body = await readJsonBody(req);
+        const form = parseForm(body.form || body, defaultModel);
+        const session = formToSession(form);
+        return json(res, 200, workspaceResult(String(body.text || ""), session, {
+          mode: "loaded",
+          usage: EMPTY_USAGE()
+        }));
       }
 
       if (method === "POST" && url === "/api/fix-diagnostics") {
@@ -1474,8 +2177,21 @@ export async function startBarzUi(options: BarzUiOptions = {}) {
         const form = parseForm(body.form || body, defaultModel);
         const session = formToSession(form);
         const sourceText = String(body.text || "").trim();
-        const fallback = sourceText ? sourceText : (await generateTarget(session)).text;
-        return json(res, 200, await runFixDiagnostics(session, fallback, session.model));
+        let fallback = sourceText;
+        const seedUsage = EMPTY_USAGE();
+        if (!fallback) {
+          const generated = await generateTarget(session);
+          fallback = generated.text;
+          mergeUsage(seedUsage, generated.usage);
+        }
+        const result = await runFixDiagnostics(session, fallback, session.model);
+        mergeUsage(result.usage, seedUsage);
+        recordUsage(session.projectName, result.usage);
+        return json(res, 200, workspaceResult(result.text, session, {
+          mode: result.mode,
+          usage: result.usage,
+          warning: result.warning
+        }));
       }
 
       if (method === "POST" && url === "/api/polish") {
@@ -1483,11 +2199,19 @@ export async function startBarzUi(options: BarzUiOptions = {}) {
         const form = parseForm(body.form || body, defaultModel);
         const session = formToSession(form);
         const sourceText = String(body.text || "").trim();
-        const fallback = sourceText ? sourceText : (await generateTarget(session)).text;
-        const text = await polishText(session, fallback, session.model);
-        return json(res, 200, buildWorkspaceResultFromText(text, session, {
+        let fallback = sourceText;
+        const seedUsage = EMPTY_USAGE();
+        if (!fallback) {
+          const generated = await generateTarget(session);
+          fallback = generated.text;
+          mergeUsage(seedUsage, generated.usage);
+        }
+        const polished = await polishText(session, fallback, session.model);
+        mergeUsage(polished.usage, seedUsage);
+        recordUsage(session.projectName, polished.usage);
+        return json(res, 200, workspaceResult(polished.text, session, {
           mode: "polished",
-          usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }
+          usage: polished.usage
         }));
       }
 
@@ -1496,14 +2220,64 @@ export async function startBarzUi(options: BarzUiOptions = {}) {
         const form = parseForm(body.form || body, defaultModel);
         const session = formToSession(form);
         const sourceText = String(body.text || "").trim();
-        const fallback = sourceText ? sourceText : (await generateTarget(session)).text;
-        return json(res, 200, await runIdealPass(session, fallback, session.model));
+        let fallback = sourceText;
+        const seedUsage = EMPTY_USAGE();
+        if (!fallback) {
+          const generated = await generateTarget(session);
+          fallback = generated.text;
+          mergeUsage(seedUsage, generated.usage);
+        }
+        const result = await runIdealPass(session, fallback, session.model);
+        mergeUsage(result.usage, seedUsage);
+        recordUsage(session.projectName, result.usage);
+        return json(res, 200, workspaceResult(result.text, session, {
+          mode: result.mode,
+          usage: result.usage,
+          warning: result.warning
+        }));
+      }
+
+      if (method === "POST" && url === "/api/assistant/chat") {
+        const body = await readJsonBody(req);
+        const form = parseForm(body.form || body, defaultModel);
+        const session = formToSession(form);
+        const history = Array.isArray(body.history)
+          ? body.history
+              .map((item: any) => ({
+                role: item?.role === "assistant" ? "assistant" : "user",
+                content: String(item?.content || "")
+              }))
+              .filter((item: AssistantMessage) => item.content.trim())
+          : [];
+        const text = String(body.text || "");
+        const reply = await runAssistantChat(session, text, history, session.model);
+        recordUsage(session.projectName, reply.usage);
+        return json(res, 200, {
+          reply: reply.reply,
+          command: reply.command,
+          usage: cloneUsage(reply.usage),
+          usageMeta: workspaceResult(text, session, { mode: "loaded", usage: EMPTY_USAGE() }).usageMeta
+        });
+      }
+
+      if (method === "POST" && url === "/api/assistant/transcribe") {
+        const body = await readJsonBody(req);
+        const text = await transcribeAssistantAudio(String(body?.audioBase64 || ""), String(body?.mimeType || ""));
+        return json(res, 200, { text });
       }
 
       if (method === "POST" && url === "/api/project/save") {
         const body = await readJsonBody(req);
         const form = parseForm(body.form || body, defaultModel);
         const name = compactWhitespace(form.projectName || body.name || "barz-ui");
+        const untitledUsage = sessionProjectUsage.get("__untitled__");
+        if (untitledUsage && name) {
+          const currentNamedUsage = sessionProjectUsage.get(name) || EMPTY_USAGE();
+          mergeUsage(currentNamedUsage, cloneUsage(untitledUsage));
+          sessionProjectUsage.set(name, currentNamedUsage);
+          mergeUsageIntoProject(name, cloneUsage(untitledUsage));
+          sessionProjectUsage.delete("__untitled__");
+        }
         const savedTo = persistProject(name, { ...form, projectName: name }, String(body.text || ""));
         return json(res, 200, { ok: true, name, savedTo, projects: listProjects() });
       }
@@ -1519,9 +2293,9 @@ export async function startBarzUi(options: BarzUiOptions = {}) {
         const session = formToSession(form);
         const text = target === "hook" ? project.lastHook : target === "punch" ? project.lastPunch : project.lastOutput;
         const result = text
-          ? buildWorkspaceResultFromText(text, session, {
+          ? workspaceResult(text, session, {
               mode: "loaded",
-              usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 }
+              usage: EMPTY_USAGE()
             })
           : null;
         return json(res, 200, { form, result });
